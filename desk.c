@@ -4,7 +4,8 @@
  * prints, in a dark box under the windows, as big as the text. The
  * widgets are the lines of ~/.config/desk/widgets. `desk edit` puts them
  * over everything to drag them around, with guides that pull them to the
- * edges and the middle of the screen, like in an image editor.
+ * edges and the middle of the screen, like in an image editor; there
+ * widgets are also added, changed and deleted.
  * Font, colours, sizes: config.h.
  */
 #define _GNU_SOURCE
@@ -13,6 +14,7 @@
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -21,6 +23,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -31,6 +34,7 @@
 #include <pango/pangocairo.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
@@ -40,6 +44,9 @@
 #define MAXW    64
 #define MAXOUT  16
 #define MAXOUTB (256 * 1024) /* what a command may print */
+#define MAXROWS 300          /* a growing screen */
+#define MAXCOLS 400
+#define WIDE    0xffffffffu  /* a cell that is the right half of a wide character */
 
 enum {
 	T = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP,
@@ -83,13 +90,33 @@ typedef struct {
 } Output;
 
 typedef struct {
+	uint32_t ch;             /* a code point; 0 = nothing there */
+	int32_t fg, bg;          /* 0xRRGGBB; -1 = the box's own */
+	bool bold, rev;
+} Cell;
+
+typedef struct {
+	Cell *c;
+	int rows, cols;
+	bool fixed;              /* a terminal of a set size; else it grows */
+	int y, x, sy, sx;        /* the cursor and the saved one */
+	int top, bot;            /* the rows that scroll */
+	Cell pen;                /* how what comes next looks */
+	char part[64];           /* an escape or a character cut by the end of a read */
+	size_t npart;
+} Term;
+
+typedef struct {
 	int line;                /* its line in the file */
 	char name[64], output[64];
 	char *cmd;
 	unsigned anchor;         /* the edges it keeps to; none on an axis = the middle */
 	int mx, my;              /* how far from those edges */
 	int every;               /* run again after so many seconds; 0 = once */
-	char *text;              /* what it printed, without the colour codes */
+	int tcols, trows;        /* `term`: runs in a terminal this big; 0 = a command that ends */
+	Term term;               /* what it printed, as a terminal shows it */
+	bool changed;            /* a `term` one drew something */
+	char *text;              /* the screen as text, and its colours */
 	PangoAttrList *attrs;    /* the colours */
 	int w, h;                /* the box */
 	pid_t pid;
@@ -134,7 +161,22 @@ static Widget *sel;
 static bool dragging;
 static double offx, offy;
 static int dragx, dragy, snapx = -1, snapy = -1;
-static bool shift;
+static bool shift, ctrl;
+static int rep_fd = -1, rep_rate = 25, rep_delay = 600; /* a held key, as the compositor says */
+static uint32_t rep_key;
+static uint32_t lastclick;
+static Widget *lastw;
+
+/* typing a command: n a new widget, e (or a double click) the chosen one */
+static bool typing;
+static Widget *target;    /* NULL: a new one */
+static Output *tout;      /* where a new one goes */
+static int field;         /* 0 the command, 1 every how many seconds, 2 the terminal size */
+static char ibuf[3][1024];
+
+static struct xkb_context *xctx;
+static struct xkb_keymap *xkm;
+static struct xkb_state *xst;
 
 /* ---------------------------------------------------------------- util */
 
@@ -198,92 +240,420 @@ addattr(PangoAttrList *al, PangoAttribute *a, size_t from, size_t to)
 	pango_attr_list_insert(al, a);
 }
 
-/* what a command printed -> text and colours (only "\e[...m" counts) */
+/* ------------------------------------------------------------ terminal */
+
+/* A command's output is played onto a screen of cells, like in a
+ * terminal: colours, the cursor moving about (pfetch, fastfetch put their
+ * text next to the logo that way), clearing. A command that ends draws on
+ * a screen that grows as it needs; a `term` widget runs in a terminal of
+ * its own size and keeps redrawing it (tty-clock). */
+
 static void
-settext(Widget *w, const char *s, size_t n)
+term_free(Term *t)
 {
-	char *t = xmalloc(n + 1);
-	size_t o = 0, from = 0, i;
-	long fg = -1;
-	bool bold = false;
-	PangoAttrList *al = pango_attr_list_new();
+	free(t->c);
+	memset(t, 0, sizeof *t);
+}
 
-#define FLUSH() do { \
-	if (o > from && fg >= 0) \
-		addattr(al, pango_attr_foreground_new((fg >> 16 & 255) * 257, (fg >> 8 & 255) * 257, (fg & 255) * 257), from, o); \
-	if (o > from && bold) \
-		addattr(al, pango_attr_weight_new(PANGO_WEIGHT_BOLD), from, o); \
-	from = o; \
-} while (0)
+static void
+term_reset(Term *t, int rows, int cols, bool fixed)
+{
+	term_free(t);
+	t->fixed = fixed;
+	t->pen = (Cell){ .fg = -1, .bg = -1 };
+	if (fixed) {
+		t->rows = rows;
+		t->cols = cols;
+		t->c = xmalloc((size_t)rows * (size_t)cols * sizeof *t->c);
+		for (int i = 0; i < rows * cols; i++)
+			t->c[i] = (Cell){ .fg = -1, .bg = -1 };
+	}
+	t->bot = rows - 1;
+}
 
-	for (i = 0; i < n; i++) {
-		unsigned char c = (unsigned char)s[i];
-		if (c == 0x1b) {
-			if (i + 1 < n && s[i + 1] == '[') {
-				size_t j = i + 2;
-				int v[32], nv = 0, cur = 0;
-				while (j < n && (s[j] < 0x40 || s[j] > 0x7e)) {
-					if (s[j] >= '0' && s[j] <= '9') {
-						cur = cur * 10 + (s[j] - '0');
-					} else if (s[j] == ';' && nv < 31) {
-						v[nv++] = cur;
-						cur = 0;
-					}
-					j++;
-				}
-				if (j < n && s[j] == 'm') {
-					v[nv++] = cur; /* "\e[m" is "\e[0m" */
-					FLUSH();
-					for (int k = 0; k < nv; k++) {
-						int a = v[k];
-						if (a == 0)
-							fg = -1, bold = false;
-						else if (a == 1)
-							bold = true;
-						else if (a == 22)
-							bold = false;
-						else if (a >= 30 && a <= 37)
-							fg = ansi[a - 30];
-						else if (a >= 90 && a <= 97)
-							fg = ansi[a - 90 + 8];
-						else if (a == 39)
-							fg = -1;
-						else if (a == 38 && k + 2 < nv && v[k + 1] == 5)
-							fg = xterm256(v[k + 2] & 255), k += 2;
-						else if (a == 38 && k + 4 < nv && v[k + 1] == 2)
-							fg = (v[k + 2] & 255) << 16 | (v[k + 3] & 255) << 8 | (v[k + 4] & 255), k += 4;
-						else if ((a == 48 && k + 1 < nv) && (v[k + 1] == 5 || v[k + 1] == 2))
-							k += v[k + 1] == 5 ? 2 : 4; /* backgrounds: the box is the background */
-					}
-				}
-				i = j;
+/* the cell at y, x; a growing screen grows to it; NULL: off the screen */
+static Cell *
+cell(Term *t, int y, int x)
+{
+	if (y < 0 || x < 0)
+		return NULL;
+	if (t->fixed)
+		return y < t->rows && x < t->cols ? &t->c[y * t->cols + x] : NULL;
+	if (y >= MAXROWS || x >= MAXCOLS)
+		return NULL;
+	if (y >= t->rows || x >= t->cols) {
+		int rows = y >= t->rows ? y + 16 : t->rows, cols = x >= t->cols ? x + 32 : t->cols;
+		Cell *c;
+		rows = rows > MAXROWS ? MAXROWS : rows;
+		cols = cols > MAXCOLS ? MAXCOLS : cols;
+		c = xmalloc((size_t)rows * (size_t)cols * sizeof *c);
+		for (int i = 0; i < rows * cols; i++)
+			c[i] = (Cell){ .fg = -1, .bg = -1 };
+		for (int r = 0; r < t->rows; r++)
+			memcpy(&c[r * cols], &t->c[r * t->cols], (size_t)t->cols * sizeof *c);
+		free(t->c);
+		t->c = c;
+		t->rows = rows;
+		t->cols = cols;
+	}
+	return &t->c[y * t->cols + x];
+}
+
+static void
+erase(Term *t, int y, int x0, int x1)
+{
+	Cell blank = { .fg = -1, .bg = t->pen.bg };
+	if (!t->fixed)
+		x1 = x1 < t->cols ? x1 : t->cols;
+	for (int x = x0 < 0 ? 0 : x0; x < x1; x++) {
+		Cell *c = t->fixed || y < t->rows ? cell(t, y, x) : NULL;
+		if (c)
+			*c = blank;
+	}
+}
+
+/* rows top..bot one up (n > 0) or down (n < 0); a fixed screen only */
+static void
+scroll(Term *t, int top, int bot, int n)
+{
+	for (; n > 0; n--) {
+		memmove(&t->c[top * t->cols], &t->c[(top + 1) * t->cols], (size_t)(bot - top) * (size_t)t->cols * sizeof *t->c);
+		erase(t, bot, 0, t->cols);
+	}
+	for (; n < 0; n++) {
+		memmove(&t->c[(top + 1) * t->cols], &t->c[top * t->cols], (size_t)(bot - top) * (size_t)t->cols * sizeof *t->c);
+		erase(t, top, 0, t->cols);
+	}
+}
+
+static void
+newline(Term *t)
+{
+	if (t->fixed && t->y == t->bot)
+		scroll(t, t->top, t->bot, 1);
+	else
+		t->y++;
+}
+
+static void
+put(Term *t, uint32_t ch)
+{
+	int wide = g_unichar_iswide(ch) ? 2 : 1;
+	Cell *c;
+	if (g_unichar_iszerowidth(ch))
+		return;
+	if (t->fixed && t->x + wide > t->cols) {
+		t->x = 0;
+		newline(t);
+	}
+	if ((c = cell(t, t->y, t->x))) {
+		*c = t->pen;
+		c->ch = ch;
+	}
+	if (wide == 2 && (c = cell(t, t->y, t->x + 1))) {
+		*c = t->pen;
+		c->ch = WIDE; /* the right half of the one before */
+	}
+	t->x += wide;
+}
+
+static int32_t
+sgrcolor(const int *v, int nv, int *k)
+{
+	if (*k + 2 < nv && v[*k + 1] == 5) {
+		*k += 2;
+		return (int32_t)xterm256(v[*k] & 255);
+	}
+	if (*k + 4 < nv && v[*k + 1] == 2) {
+		*k += 4;
+		return (v[*k - 2] & 255) << 16 | (v[*k - 1] & 255) << 8 | (v[*k] & 255);
+	}
+	return -1;
+}
+
+static void
+sgr(Term *t, const int *v, int nv)
+{
+	Cell *p = &t->pen;
+	for (int k = 0; k < nv; k++) {
+		int a = v[k];
+		if (a == 0)
+			*p = (Cell){ .fg = -1, .bg = -1 };
+		else if (a == 1)
+			p->bold = true;
+		else if (a == 22)
+			p->bold = false;
+		else if (a == 7)
+			p->rev = true;
+		else if (a == 27)
+			p->rev = false;
+		else if (a >= 30 && a <= 37)
+			p->fg = (int32_t)ansi[a - 30];
+		else if (a >= 90 && a <= 97)
+			p->fg = (int32_t)ansi[a - 90 + 8];
+		else if (a == 39)
+			p->fg = -1;
+		else if (a == 38)
+			p->fg = sgrcolor(v, nv, &k);
+		else if (a >= 40 && a <= 47)
+			p->bg = (int32_t)ansi[a - 40];
+		else if (a >= 100 && a <= 107)
+			p->bg = (int32_t)ansi[a - 100 + 8];
+		else if (a == 49)
+			p->bg = -1;
+		else if (a == 48)
+			p->bg = sgrcolor(v, nv, &k);
+	}
+}
+
+static void
+csi(Term *t, char priv, const int *v, int nv, char f)
+{
+	int a = nv > 0 ? v[0] : 0, n = a > 0 ? a : 1, last = t->fixed ? t->rows - 1 : MAXROWS - 1;
+	switch (f) {
+	case 'm': sgr(t, v, nv > 0 ? nv : 1); return;
+	case 'A': t->y -= n; break;
+	case 'B': case 'e': t->y += n; break;
+	case 'C': case 'a': t->x += n; break;
+	case 'D': t->x -= n; break;
+	case 'E': t->y += n; t->x = 0; break;
+	case 'F': t->y -= n; t->x = 0; break;
+	case 'G': case '`': t->x = n - 1; break;
+	case 'd': t->y = n - 1; break;
+	case 'H': case 'f': t->y = n - 1; t->x = (nv > 1 && v[1] > 0 ? v[1] : 1) - 1; break;
+	case 'J':
+		if (a == 0)
+			erase(t, t->y, t->x, t->fixed ? t->cols : MAXCOLS);
+		for (int y = a == 0 ? t->y + 1 : 0; y < t->rows && (a != 1 || y < t->y); y++)
+			erase(t, y, 0, t->cols);
+		if (a == 1)
+			erase(t, t->y, 0, t->x + 1);
+		break;
+	case 'K':
+		erase(t, t->y, a == 0 ? t->x : 0, a == 1 ? t->x + 1 : t->fixed ? t->cols : MAXCOLS);
+		break;
+	case 'X': erase(t, t->y, t->x, t->x + n); break;
+	case 'P': case '@':
+		if (t->fixed && t->y < t->rows && t->x < t->cols) {
+			Cell *row = &t->c[t->y * t->cols];
+			int m = n < t->cols - t->x ? n : t->cols - t->x;
+			if (f == 'P') {
+				memmove(row + t->x, row + t->x + m, (size_t)(t->cols - t->x - m) * sizeof *row);
+				erase(t, t->y, t->cols - m, t->cols);
 			} else {
-				i++; /* "\e" and one more */
+				memmove(row + t->x + m, row + t->x, (size_t)(t->cols - t->x - m) * sizeof *row);
+				erase(t, t->y, t->x, t->x + m);
+			}
+		}
+		break;
+	case 'L': case 'M':
+		if (t->fixed && t->y >= t->top && t->y <= t->bot)
+			scroll(t, t->y, t->bot, f == 'L' ? -n : n);
+		break;
+	case 'S': if (t->fixed) scroll(t, t->top, t->bot, n); break;
+	case 'T': if (t->fixed) scroll(t, t->top, t->bot, -n); break;
+	case 'r':
+		if (t->fixed) {
+			t->top = a > 0 ? a - 1 : 0;
+			t->bot = nv > 1 && v[1] > 0 && v[1] <= t->rows ? v[1] - 1 : t->rows - 1;
+			if (t->top >= t->bot)
+				t->top = 0, t->bot = t->rows - 1;
+			t->y = t->x = 0;
+		}
+		break;
+	case 's': t->sy = t->y; t->sx = t->x; break;
+	case 'u': t->y = t->sy; t->x = t->sx; break;
+	case 'h':
+		if (priv == '?' && (a == 1049 || a == 47 || a == 1047)) { /* the other screen: a clean one */
+			for (int y = 0; y < t->rows; y++)
+				erase(t, y, 0, t->cols);
+			t->y = t->x = 0;
+		}
+		break;
+	}
+	t->y = t->y < 0 ? 0 : t->y > last ? last : t->y;
+	t->x = t->x < 0 ? 0 : t->fixed && t->x >= t->cols ? t->cols - 1 : t->x;
+}
+
+/* bytes onto the screen; an escape or a character cut by the end of
+ * them waits in t->part for the next ones */
+static void
+feed(Term *t, const char *in, size_t n)
+{
+	char *buf = xmalloc(t->npart + n);
+	const unsigned char *s = (const unsigned char *)buf;
+	size_t len = t->npart + n, i = 0;
+
+	memcpy(buf, t->part, t->npart);
+	memcpy(buf + t->npart, in, n);
+	t->npart = 0;
+	while (i < len) {
+		unsigned char c = s[i];
+		size_t start = i;
+		if (c == 0x1b) {
+			if (i + 1 >= len)
+				goto cut;
+			c = s[i + 1];
+			if (c == '[') {
+				int v[32], nv = 0, cur = 0;
+				bool any = false;
+				char priv = 0;
+				size_t j = i + 2;
+				for (; j < len && (s[j] < 0x40 || s[j] > 0x7e); j++) {
+					if (s[j] >= '0' && s[j] <= '9')
+						cur = cur * 10 + (s[j] - '0'), any = true;
+					else if (s[j] == ';' && nv < 31)
+						v[nv++] = cur, cur = 0, any = true;
+					else if (s[j] == '?' || s[j] == '>' || s[j] == '=')
+						priv = (char)s[j];
+				}
+				if (j >= len)
+					goto cut;
+				if (any && nv < 32)
+					v[nv++] = cur;
+				csi(t, priv, v, nv, (char)s[j]);
+				i = j + 1;
+			} else if (c == ']' || c == 'P' || c == '_') { /* a title and such: up to BEL or ESC \ */
+				size_t j = i + 2;
+				while (j < len && s[j] != 7 && !(s[j] == 0x1b && j + 1 < len && s[j + 1] == '\\'))
+					j++;
+				if (j >= len)
+					goto cut;
+				i = j + (s[j] == 7 ? 1 : 2);
+			} else if (c == '(' || c == ')' || c == '*' || c == '+' || c == '#' || c == '%') {
+				if (i + 2 >= len)
+					goto cut;
+				i += 3;
+			} else {
+				if (c == '7')
+					t->sy = t->y, t->sx = t->x;
+				else if (c == '8')
+					t->y = t->sy, t->x = t->sx;
+				else if (c == 'M' && t->fixed && t->y == t->top)
+					scroll(t, t->top, t->bot, -1);
+				else if (c == 'M' && t->y > 0)
+					t->y--;
+				else if (c == 'D')
+					newline(t);
+				else if (c == 'E')
+					newline(t), t->x = 0;
+				else if (c == 'c')
+					term_reset(t, t->rows, t->cols, t->fixed);
+				i += 2;
 			}
 			continue;
 		}
-		if (c == '\r' || (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f)
+		if (c < 0x20 || c == 0x7f) {
+			if (c == '\n') {
+				newline(t);
+				if (!t->fixed) /* from a pipe: no terminal makes "\n" into "\r\n" */
+					t->x = 0;
+			} else if (c == '\r') {
+				t->x = 0;
+			} else if (c == '\b' && t->x > 0) {
+				t->x--;
+			} else if (c == '\t') {
+				t->x = (t->x / 8 + 1) * 8;
+				if (t->fixed && t->x >= t->cols)
+					t->x = t->cols - 1;
+			}
+			i++;
 			continue;
-		t[o++] = (char)c;
+		}
+		{
+			int k = c < 0x80 ? 1 : c >> 5 == 6 ? 2 : c >> 4 == 14 ? 3 : c >> 3 == 30 ? 4 : 0;
+			gunichar ch;
+			if (k == 0) {
+				put(t, 0xfffd);
+				i++;
+				continue;
+			}
+			if (i + (size_t)k > len)
+				goto cut;
+			ch = g_utf8_get_char_validated((const char *)s + i, k);
+			put(t, ch == (gunichar)-1 || ch == (gunichar)-2 ? 0xfffd : ch);
+			i += (size_t)k;
+		}
+		continue;
+cut:
+		if (len - start <= sizeof t->part) {
+			memcpy(t->part, s + start, len - start);
+			t->npart = len - start;
+		}
+		break;
 	}
-	FLUSH();
-#undef FLUSH
-	while (o > 0 && (t[o - 1] == '\n' || t[o - 1] == ' '))
-		o--;
-	t[o] = 0;
-	if (!g_utf8_validate(t, -1, NULL)) {
-		char *ok = g_utf8_make_valid(t, -1);
-		free(t);
-		t = xstrdup(ok);
-		g_free(ok);
-		pango_attr_list_unref(al);
-		al = pango_attr_list_new(); /* the places no longer match */
+	free(buf);
+}
+
+/* the screen -> text and colours for pango. A growing screen loses its
+ * empty end of every row and its empty rows at the bottom; a fixed one
+ * stays as big as it is, so the box does not change its size. */
+static void
+term_text(Term *t, char **text, PangoAttrList **attrs)
+{
+	GString *g = g_string_new(NULL);
+	PangoAttrList *al = pango_attr_list_new();
+	int rows = t->rows;
+
+	if (!t->fixed) {
+		while (rows > 0) {
+			bool empty = true;
+			for (int x = 0; x < t->cols; x++)
+				if (t->c[(rows - 1) * t->cols + x].ch > ' ' || t->c[(rows - 1) * t->cols + x].bg >= 0)
+					empty = false;
+			if (!empty)
+				break;
+			rows--;
+		}
 	}
+	for (int y = 0; y < rows; y++) {
+		Cell *row = &t->c[y * t->cols];
+		int end = t->cols;
+		if (!t->fixed)
+			while (end > 0 && row[end - 1].ch <= ' ' && row[end - 1].bg < 0)
+				end--;
+		for (int x = 0; x < end;) {
+			Cell *c = &row[x];
+			int32_t fg = c->rev ? (c->bg >= 0 ? c->bg : (int32_t)box) : c->fg;
+			int32_t bg = c->rev ? (c->fg >= 0 ? c->fg : (int32_t)ink) : c->bg;
+			bool bold = c->bold, rev = c->rev;
+			size_t from = g->len;
+			/* a run of cells that look the same */
+			for (; x < end && row[x].fg == c->fg && row[x].bg == c->bg && row[x].bold == bold && row[x].rev == rev; x++)
+				if (row[x].ch != WIDE)
+					g_string_append_unichar(g, row[x].ch ? row[x].ch : ' ');
+			if (fg >= 0)
+				addattr(al, pango_attr_foreground_new((fg >> 16 & 255) * 257, (fg >> 8 & 255) * 257, (fg & 255) * 257), from, g->len);
+			if (bg >= 0)
+				addattr(al, pango_attr_background_new((bg >> 16 & 255) * 257, (bg >> 8 & 255) * 257, (bg & 255) * 257), from, g->len);
+			if (bold)
+				addattr(al, pango_attr_weight_new(PANGO_WEIGHT_BOLD), from, g->len);
+		}
+		if (y + 1 < rows)
+			g_string_append_c(g, '\n');
+	}
+	*text = xstrdup(g->str);
+	*attrs = al;
+	g_string_free(g, TRUE);
+}
+
+/* the screen as the widget shows it */
+static void
+settext(Widget *w)
+{
 	free(w->text);
 	if (w->attrs)
 		pango_attr_list_unref(w->attrs);
-	w->text = t;
-	w->attrs = al;
+	term_text(&w->term, &w->text, &w->attrs);
+}
+
+/* what a command that has ended printed, all at once */
+static void
+setoutput(Widget *w, const char *s, size_t n)
+{
+	term_reset(&w->term, 0, 0, false);
+	feed(&w->term, s, n);
+	settext(w);
 }
 
 /* ---------------------------------------------------------------- text */
@@ -541,11 +911,43 @@ show(Widget *w)
 	w->surf.dirty = true;
 }
 
+/* in a terminal of its own (`term`): it keeps drawing, the widget follows */
+static void
+runterm(Widget *w)
+{
+	struct winsize ws = { .ws_row = (unsigned short)w->trows, .ws_col = (unsigned short)w->tcols };
+	int fd;
+	if ((w->pid = forkpty(&fd, NULL, NULL, &ws)) < 0) {
+		w->pid = 0;
+		return;
+	}
+	if (w->pid == 0) {
+		sigset_t none;
+		sigemptyset(&none);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		signal(SIGCHLD, SIG_DFL);
+		setenv("TERM", "xterm-256color", 1);
+		setenv("COLORTERM", "truecolor", 1);
+		execl("/bin/sh", "sh", "-c", w->cmd, (char *)NULL);
+		_exit(127);
+	}
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	fcntl(fd, F_SETFL, O_NONBLOCK);
+	w->fd = fd;
+	term_reset(&w->term, w->trows, w->tcols, true);
+}
+
 static void
 run(Widget *w)
 {
 	int p[2], nul;
-	if (w->pid || pipe2(p, O_CLOEXEC) < 0)
+	if (w->pid)
+		return;
+	if (w->tcols > 0) {
+		runterm(w);
+		return;
+	}
+	if (pipe2(p, O_CLOEXEC) < 0)
 		return;
 	if ((w->pid = fork()) < 0) {
 		w->pid = 0;
@@ -580,6 +982,20 @@ readout(Widget *w)
 {
 	char tmp[8192];
 	ssize_t n;
+	if (w->tcols > 0) {
+		while ((n = read(w->fd, tmp, sizeof tmp)) > 0) {
+			feed(&w->term, tmp, (size_t)n);
+			w->changed = true;
+		}
+		if (n < 0 && (errno == EAGAIN || errno == EINTR))
+			return;
+		/* it has ended (EIO from a terminal): the last screen stays */
+		close(w->fd);
+		w->fd = -1;
+		w->pid = 0;
+		w->next = w->every > 0 ? time(NULL) + w->every : 0;
+		return;
+	}
 	while ((n = read(w->fd, tmp, sizeof tmp)) > 0) {
 		if (w->outlen + (size_t)n > MAXOUTB)
 			n = (ssize_t)(MAXOUTB - w->outlen);
@@ -597,9 +1013,12 @@ readout(Widget *w)
 	w->fd = -1;
 	w->pid = 0; /* SIGCHLD is ignored: no zombies */
 	w->next = w->every > 0 ? time(NULL) + w->every : 0;
-	settext(w, w->out ? w->out : "", w->outlen);
+	setoutput(w, w->out ? w->out : "", w->outlen);
 	measure(w);
 	show(w);
+	if (editing)
+		for (int i = 0; i < nouts; i++)
+			outs[i].edit.dirty = true;
 }
 
 static void
@@ -607,7 +1026,10 @@ widget_free(Widget *w)
 {
 	surf_free(&w->surf);
 	if (w->fd >= 0)
-		close(w->fd);
+		close(w->fd); /* a `term` one gets SIGHUP from its terminal */
+	if (w->pid > 0)
+		kill(w->tcols > 0 ? -w->pid : w->pid, SIGTERM);
+	term_free(&w->term);
 	free(w->cmd);
 	free(w->text);
 	free(w->out);
@@ -686,6 +1108,12 @@ parseline(const char *line, Widget *w, char *err, size_t errsize)
 			memcpy(w->output, t, strlen(t) + 1);
 		} else if (!strcmp(t, "every") && (t = word(&p, buf, sizeof buf))) {
 			w->every = atoi(t);
+		} else if (!strcmp(t, "term") && (t = word(&p, buf, sizeof buf))) {
+			if (sscanf(t, "%dx%d", &w->tcols, &w->trows) != 2 || w->tcols < 1 || w->trows < 1 ||
+			    w->tcols > MAXCOLS || w->trows > MAXROWS) {
+				snprintf(err, errsize, "term: COLUMNSxROWS, like 40x10");
+				return false;
+			}
 		} else if (!strcmp(t, "at") && (t = word(&p, buf, sizeof buf))) {
 			size_t i;
 			for (i = 0; i < LEN(anchors) && strcmp(anchors[i].name, t); i++)
@@ -727,7 +1155,9 @@ fmtline(const Widget *w, char *s, size_t size)
 	if (k >= 0 && (size_t)k < size)
 		k += snprintf(s + k, size - k, " at %s %d,%d", anchorname(w->anchor), w->mx, w->my);
 	if (w->every > 0 && k >= 0 && (size_t)k < size)
-		snprintf(s + k, size - k, " every %d", w->every);
+		k += snprintf(s + k, size - k, " every %d", w->every);
+	if (w->tcols > 0 && k >= 0 && (size_t)k < size)
+		snprintf(s + k, size - k, " term %dx%d", w->tcols, w->trows);
 }
 
 static const char example[] =
@@ -813,6 +1243,13 @@ save(void)
 
 	for (int i = 0; i < nws; i++) {
 		fmtline(&ws[i], buf, sizeof buf);
+		if (ws[i].line < 0) { /* a new one: at the end */
+			lines = realloc(lines, (size_t)(nlines + 1) * sizeof *lines);
+			if (!lines)
+				die("out of memory");
+			lines[nlines] = NULL;
+			ws[i].line = nlines++;
+		}
 		free(lines[ws[i].line]);
 		lines[ws[i].line] = xstrdup(buf);
 	}
@@ -825,7 +1262,8 @@ save(void)
 		return;
 	}
 	for (int i = 0; i < nlines; i++)
-		fprintf(f, "%s\n", lines[i]);
+		if (lines[i]) /* NULL: a deleted widget */
+			fprintf(f, "%s\n", lines[i]);
 	if (fflush(f) != 0 || fsync(fd) != 0 || fclose(f) != 0 || rename(tmp, real) < 0) {
 		fprintf(stderr, "desk: could not save %s: %s\n", real, strerror(errno));
 		unlink(tmp);
@@ -898,6 +1336,36 @@ guide(cairo_t *cr, double x0, double y0, double x1, double y1)
 	cairo_set_dash(cr, NULL, 0, 0);
 }
 
+/* a line of text in a box at the bottom, in the middle: the command
+ * being typed (wide, the widget font) or the keys (small) */
+static void
+bar(cairo_t *cr, int W, int H, const char *s, bool wide)
+{
+	PangoLayout *l = pango_cairo_create_layout(cr);
+	int tw, th, bw, bh, px = wide ? pad : pad * 3 / 4, py = wide ? pad : pad / 2;
+	double x, y;
+	pango_layout_set_font_description(l, wide ? fdesc : ldesc);
+	pango_layout_set_text(l, s, -1);
+	pango_layout_get_pixel_size(l, &tw, &th);
+	bw = tw + 2 * px;
+	if (wide && bw < W / 2)
+		bw = W / 2;
+	bh = th + 2 * py;
+	x = (W - bw) / 2.0;
+	y = H - bh - (wide ? gap : 16);
+	setcol(cr, box, 1);
+	cairo_rectangle(cr, x, y, bw, bh);
+	cairo_fill(cr);
+	setcol(cr, edge != box ? edge : accent, 1);
+	cairo_set_line_width(cr, 1);
+	cairo_rectangle(cr, x + 0.5, y + 0.5, bw - 1, bh - 1);
+	cairo_stroke(cr);
+	setcol(cr, wide ? ink : accent, 1);
+	cairo_move_to(cr, x + px, y + py);
+	pango_cairo_show_layout(cr, l);
+	g_object_unref(l);
+}
+
 static void
 paint_edit(void *owner, cairo_t *cr, int W, int H)
 {
@@ -927,10 +1395,14 @@ paint_edit(void *owner, cairo_t *cr, int W, int H)
 		if (snapy >= 0)
 			guide(cr, 0, gy[snapy] + 0.5, W, gy[snapy] + 0.5);
 	}
-	setcol(cr, accent, 1);
-	label(cr, "drag or Tab: choose, it snaps to the edges and the middle   1-9: place like the numpad"
-	      "   arrows: 1 px, with Shift 10   Enter: save   Esc: cancel",
-	      W / 2.0, H - 16, true);
+	if (typing && o == tout) {
+		char s[3300];
+		snprintf(s, sizeof s, "command  %s%s     every  %s%s     term  %s%s", ibuf[0], field == 0 ? "\u258f" : "",
+		         ibuf[1], field == 1 ? "\u258f" : "", ibuf[2], field == 2 ? "\u258f" : "");
+		bar(cr, W, H, s, true);
+	} else if (!typing) {
+		bar(cr, W, H, "n new    e edit    del delete    1-9 place    enter save    esc cancel", false);
+	}
 }
 
 static void
@@ -966,7 +1438,8 @@ leave_edit(bool keep)
 		return;
 	editing = false;
 	dragging = false;
-	sel = NULL;
+	typing = false;
+	sel = lastw = NULL;
 	pout = NULL;
 	for (int i = 0; i < nouts; i++)
 		surf_free(&outs[i].edit);
@@ -977,6 +1450,107 @@ leave_edit(bool keep)
 	} else {
 		rebuild = true; /* back to what the file says */
 	}
+}
+
+/* a name from the command: "fortune -s | cowsay" -> fortune, fortune-2... */
+static void
+makename(Widget *w)
+{
+	char base[48];
+	size_t n = 0;
+	const char *c = w->cmd + strspn(w->cmd, " \t"), *end = c + strcspn(c, " \t|;&");
+	for (const char *s = c; s < end; s++)
+		if (*s == '/')
+			c = s + 1;
+	for (; c < end && n + 1 < sizeof base; c++)
+		if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-')
+			base[n++] = *c;
+	base[n] = 0;
+	if (!n || base[0] == '-' || (base[0] >= '0' && base[0] <= '9'))
+		snprintf(base, sizeof base, "widget");
+	snprintf(w->name, sizeof w->name, "%s", base);
+	for (int k = 2;; k++) {
+		bool taken = false;
+		for (int i = 0; i < nws; i++)
+			if (&ws[i] != w && !strcmp(ws[i].name, w->name))
+				taken = true;
+		if (!taken)
+			return;
+		snprintf(w->name, sizeof w->name, "%.40s-%d", base, k);
+	}
+}
+
+static void
+start_typing(Widget *w)
+{
+	typing = true;
+	target = w;
+	field = 0;
+	tout = w ? outof(w) : pout ? pout : outof(&(Widget){ 0 });
+	snprintf(ibuf[0], sizeof ibuf[0], "%s", w ? w->cmd : "");
+	if (w && w->every > 0)
+		snprintf(ibuf[1], sizeof ibuf[1], "%d", w->every);
+	else
+		ibuf[1][0] = 0;
+	if (w && w->tcols > 0)
+		snprintf(ibuf[2], sizeof ibuf[2], "%dx%d", w->tcols, w->trows);
+	else
+		ibuf[2][0] = 0;
+	dragging = false;
+	redraw_edit();
+}
+
+static void
+done_typing(void)
+{
+	Widget *w = target;
+	typing = false;
+	if (!ibuf[0][0])
+		return;
+	if (!w) {
+		if (nws == MAXW || !tout)
+			return;
+		w = &ws[nws++];
+		memset(w, 0, sizeof *w);
+		w->fd = -1;
+		w->line = -1;
+		w->on = tout;
+		snprintf(w->output, sizeof w->output, "%s", tout->name);
+		w->cmd = xstrdup(ibuf[0]);
+		makename(w);
+		setoutput(w, "\u2026", strlen("\u2026")); /* until it has printed something */
+		measure(w);
+		sel = w;
+	} else {
+		/* the old run stops, the new one starts */
+		if (w->fd >= 0)
+			close(w->fd);
+		if (w->pid > 0)
+			kill(w->tcols > 0 ? -w->pid : w->pid, SIGTERM);
+		w->fd = -1;
+		w->pid = 0;
+		free(w->cmd);
+		w->cmd = xstrdup(ibuf[0]);
+	}
+	w->every = atoi(ibuf[1]);
+	if (sscanf(ibuf[2], "%dx%d", &w->tcols, &w->trows) != 2 || w->tcols < 1 || w->trows < 1 ||
+	    w->tcols > MAXCOLS || w->trows > MAXROWS)
+		w->tcols = w->trows = 0;
+	w->next = 1; /* run it now */
+}
+
+static void
+remove_widget(Widget *w)
+{
+	if (w->line >= 0) {
+		free(lines[w->line]);
+		lines[w->line] = NULL;
+	}
+	widget_free(w);
+	memmove(w, w + 1, (size_t)(ws + nws - w - 1) * sizeof *w);
+	nws--;
+	sel = lastw = NULL;
+	dragging = false;
 }
 
 /* ------------------------------------------------------------- pointer */
@@ -1056,8 +1630,7 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 	(void)d;
 	(void)p;
 	(void)serial;
-	(void)t;
-	if (!editing || !pout || button != BTN_LEFT)
+	if (!editing || !pout || button != BTN_LEFT || typing)
 		return;
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		sel = NULL;
@@ -1067,6 +1640,13 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 				continue;
 			place_xy(w, pout->edit.w, pout->edit.h, &x, &y);
 			if (px >= x && px < x + w->w && py >= y && py < y + w->h) {
+				if (w == lastw && t - lastclick < 400) {
+					start_typing(w);
+					sel = w;
+					return;
+				}
+				lastw = w;
+				lastclick = t;
 				sel = w;
 				dragging = true;
 				dragx = x;
@@ -1109,11 +1689,22 @@ static const struct wl_pointer_listener ptr_listener = {
 static void
 k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t size)
 {
+	char *map;
 	(void)d;
 	(void)k;
-	(void)f;
-	(void)size;
-	close(fd); /* only key codes are used: the same on every layout */
+	if (f != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 ||
+	    (map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
+		close(fd);
+		return;
+	}
+	close(fd);
+	if (xst)
+		xkb_state_unref(xst);
+	if (xkm)
+		xkb_keymap_unref(xkm);
+	xkm = xkb_keymap_new_from_string(xctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(map, size);
+	xst = xkm ? xkb_state_new(xkm) : NULL;
 }
 
 static void
@@ -1126,6 +1717,8 @@ k_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, s
 	(void)keys;
 }
 
+static void repeat(uint32_t key);
+
 static void
 k_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
@@ -1133,6 +1726,7 @@ k_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 	(void)k;
 	(void)serial;
 	(void)s;
+	repeat(0);
 }
 
 /* 1-9 like the numpad: 7 top-left ... 5 the middle ... 3 bottom-right */
@@ -1146,18 +1740,62 @@ numpad(Widget *w, int n)
 	w->my = w->anchor & (T | B) ? gap : 0;
 }
 
+/* a key while typing: text in the current field, Tab to the other one */
 static void
-k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
+type_key(uint32_t key)
+{
+	char *b = ibuf[field], u[16];
+	size_t n = strlen(b);
+	if (key == KEY_ESC) {
+		typing = false;
+	} else if (key == KEY_ENTER || key == KEY_KPENTER) {
+		done_typing();
+	} else if (key == KEY_TAB) {
+		field = (field + (shift ? 2 : 1)) % 3;
+	} else if (key == KEY_BACKSPACE || (ctrl && key == KEY_U)) {
+		if (ctrl)
+			n = 0;
+		else
+			while (n > 0 && ((unsigned char)b[--n] & 0xc0) == 0x80)
+				;
+		b[n] = 0;
+	} else if (!ctrl && xst && xkb_state_key_get_utf8(xst, key + 8, u, sizeof u) > 0 &&
+	           (unsigned char)u[0] >= 0x20 && u[0] != 0x7f) {
+		if (field == 1 && (u[0] < '0' || u[0] > '9' || u[1]))
+			return; /* seconds: digits only */
+		if (field == 2 && (((u[0] < '0' || u[0] > '9') && u[0] != 'x') || u[1]))
+			return; /* COLUMNSxROWS */
+		if (n + strlen(u) < sizeof ibuf[0])
+			memcpy(b + n, u, strlen(u) + 1);
+	}
+}
+
+static void
+press(uint32_t key)
 {
 	static const int kp[] = { KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4, KEY_KP5, KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9 };
 	Output *o;
 	int x, y, step = shift ? 10 : 1;
-	(void)d;
-	(void)k;
-	(void)serial;
-	(void)t;
-	if (!editing || state != WL_KEYBOARD_KEY_STATE_PRESSED)
+	if (!editing)
 		return;
+	if (typing) {
+		type_key(key);
+		redraw_edit();
+		return;
+	}
+	if (key == KEY_N && !dragging) {
+		start_typing(NULL);
+		return;
+	}
+	if (key == KEY_E && sel && !dragging) {
+		start_typing(sel);
+		return;
+	}
+	if ((key == KEY_DELETE || key == KEY_BACKSPACE) && sel && !dragging) {
+		remove_widget(sel);
+		redraw_edit();
+		return;
+	}
 	if (key == KEY_ESC) {
 		leave_edit(false);
 		return;
@@ -1176,18 +1814,6 @@ k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key,
 				break;
 			}
 		}
-		redraw_edit();
-		return;
-	}
-	if (key == KEY_TAB && !dragging && nws) {
-		/* the next widget that shows something */
-		int i = sel ? (int)(sel - ws) : -1;
-		for (int n = 0; n < nws; n++) {
-			i = (i + (shift ? nws - 1 : 1)) % nws;
-			if (ws[i].text && *ws[i].text)
-				break;
-		}
-		sel = &ws[i];
 		redraw_edit();
 		return;
 	}
@@ -1213,10 +1839,45 @@ k_mods(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t l
 	(void)d;
 	(void)k;
 	(void)serial;
-	(void)lat;
-	(void)lock;
-	(void)g;
+	if (xst)
+		xkb_state_update_mask(xst, dep, lat, lock, 0, 0, g);
 	shift = dep & 1;
+	ctrl = xst && xkb_state_mod_name_is_active(xst, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+}
+
+static void
+repeat(uint32_t key)
+{
+	struct itimerspec t = { 0 };
+	rep_key = key;
+	if (key && rep_rate > 0) {
+		t.it_value.tv_sec = rep_delay / 1000;
+		t.it_value.tv_nsec = rep_delay % 1000 * 1000000L;
+		t.it_interval.tv_nsec = 1000000000L / rep_rate;
+	}
+	if (rep_fd >= 0)
+		timerfd_settime(rep_fd, 0, &t, NULL);
+}
+
+static void
+k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
+{
+	(void)d;
+	(void)k;
+	(void)serial;
+	(void)t;
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+		if (key == rep_key)
+			repeat(0);
+		return;
+	}
+	press(key);
+	/* held down: letters and Backspace while typing, arrows while moving */
+	if (editing && key != KEY_ESC && key != KEY_ENTER && key != KEY_KPENTER && key != KEY_TAB &&
+	    (typing || key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP || key == KEY_DOWN))
+		repeat(key);
+	else
+		repeat(0);
 }
 
 static void
@@ -1224,8 +1885,8 @@ k_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
 {
 	(void)d;
 	(void)k;
-	(void)rate;
-	(void)delay;
+	rep_rate = rate;
+	rep_delay = delay;
 }
 
 static const struct wl_keyboard_listener kbd_listener = {
@@ -1451,6 +2112,9 @@ main(int argc, char *argv[])
 	if ((sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK)) < 0)
 		die("signalfd: %s", strerror(errno));
 
+	rep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	if (!(xctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
+		die("xkbcommon");
 	if (!(dpy = wl_display_connect(NULL)))
 		die("no Wayland display");
 	reg = wl_display_get_registry(dpy);
@@ -1468,8 +2132,8 @@ main(int argc, char *argv[])
 	load();
 
 	for (;;) {
-		struct pollfd pfd[3 + MAXW];
-		int np = 3, timeout = -1;
+		struct pollfd pfd[4 + MAXW];
+		int np = 4, timeout = -1;
 		time_t now = time(NULL);
 
 		if (rebuild) {
@@ -1501,6 +2165,7 @@ main(int argc, char *argv[])
 		pfd[0] = (struct pollfd){ .fd = wl_display_get_fd(dpy), .events = POLLIN };
 		pfd[1] = (struct pollfd){ .fd = sfd, .events = POLLIN };
 		pfd[2] = (struct pollfd){ .fd = lsock, .events = POLLIN };
+		pfd[3] = (struct pollfd){ .fd = rep_fd, .events = POLLIN };
 		for (int i = 0; i < nws; i++)
 			if (ws[i].fd >= 0)
 				pfd[np++] = (struct pollfd){ .fd = ws[i].fd, .events = POLLIN };
@@ -1533,6 +2198,14 @@ main(int argc, char *argv[])
 					return 0;
 			}
 		}
+		if (pfd[3].revents & POLLIN) {
+			uint64_t n;
+			if (read(rep_fd, &n, sizeof n) == sizeof n && rep_key)
+				while (n-- > 0 && rep_key)
+					press(rep_key);
+			if (!editing)
+				repeat(0);
+		}
 		if (pfd[2].revents & POLLIN) {
 			int c;
 			while ((c = accept4(lsock, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
@@ -1545,9 +2218,21 @@ main(int argc, char *argv[])
 		}
 		for (int i = 0; i < nws; i++)
 			if (ws[i].fd >= 0) {
-				for (int j = 3; j < np; j++)
+				for (int j = 4; j < np; j++)
 					if (pfd[j].fd == ws[i].fd && pfd[j].revents)
 						readout(&ws[i]);
 			}
+		/* `term` widgets that drew something: show the new screen */
+		for (int i = 0; i < nws; i++) {
+			Widget *w = &ws[i];
+			if (!w->changed)
+				continue;
+			w->changed = false;
+			settext(w);
+			measure(w);
+			show(w);
+			if (editing)
+				redraw_edit();
+		}
 	}
 }

@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 CC     ?= cc
 PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
-PKGS    = wayland-client wayland-cursor cairo pangocairo
+PKGS    = wayland-client wayland-cursor cairo pangocairo xkbcommon
 WLR     = $(shell $(PKG_CONFIG) --variable=pkgdatadir wlr-protocols)
 PROTO   = $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 LAYER   = $(WLR)/unstable/wlr-layer-shell-unstable-v1.xml
