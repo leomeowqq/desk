@@ -86,6 +86,7 @@ typedef struct {
 	uint32_t gid;
 	char name[64];
 	int scale;
+	bool known;              /* its name has come */
 	Surf edit;
 } Output;
 
@@ -102,6 +103,8 @@ typedef struct {
 	int y, x, sy, sx;        /* the cursor and the saved one */
 	int top, bot;            /* the rows that scroll */
 	Cell pen;                /* how what comes next looks */
+	uint32_t last;           /* the last character, for "repeat it" */
+	bool lines;              /* letters are line drawing now: lqqk is a corner of a box */
 	char part[64];           /* an escape or a character cut by the end of a read */
 	size_t npart;
 } Term;
@@ -148,6 +151,7 @@ static int nws;
 static char **lines;
 static int nlines;
 static char cfgpath[PATH_MAX];
+static struct stat seen; /* the file as it was read or written last */
 
 static PangoFontDescription *fdesc, *ldesc;
 static cairo_t *mcr; /* for measuring */
@@ -338,10 +342,20 @@ newline(Term *t)
 static void
 put(Term *t, uint32_t ch)
 {
-	int wide = g_unichar_iswide(ch) ? 2 : 1;
+	static const uint16_t drawing[] = { /* ` to ~ */
+		0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0x00b0, 0x00b1,
+		0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba,
+		0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c,
+		0x2502, 0x2264, 0x2265, 0x03c0, 0x2260, 0x00a3, 0x00b7,
+	};
+	int wide;
 	Cell *c;
+	if (t->lines && ch >= '`' && ch <= '~')
+		ch = drawing[ch - '`'];
+	wide = g_unichar_iswide(ch) ? 2 : 1;
 	if (g_unichar_iszerowidth(ch))
 		return;
+	t->last = ch;
 	if (t->fixed && t->x + wide > t->cols) {
 		t->x = 0;
 		newline(t);
@@ -412,6 +426,10 @@ csi(Term *t, char priv, const int *v, int nv, char f)
 	int a = nv > 0 ? v[0] : 0, n = a > 0 ? a : 1, last = t->fixed ? t->rows - 1 : MAXROWS - 1;
 	switch (f) {
 	case 'm': sgr(t, v, nv > 0 ? nv : 1); return;
+	case 'b': /* the last character again; return: the cursor may wait past the end of the row */
+		for (n = n < MAXCOLS ? n : MAXCOLS; t->last && n > 0; n--)
+			put(t, t->last);
+		return;
 	case 'A': t->y -= n; break;
 	case 'B': case 'e': t->y += n; break;
 	case 'C': case 'a': t->x += n; break;
@@ -495,7 +513,7 @@ feed(Term *t, const char *in, size_t n)
 				goto cut;
 			c = s[i + 1];
 			if (c == '[') {
-				int v[32], nv = 0, cur = 0;
+				int v[32] = { 0 }, nv = 0, cur = 0;
 				bool any = false;
 				char priv = 0;
 				size_t j = i + 2;
@@ -523,6 +541,8 @@ feed(Term *t, const char *in, size_t n)
 			} else if (c == '(' || c == ')' || c == '*' || c == '+' || c == '#' || c == '%') {
 				if (i + 2 >= len)
 					goto cut;
+				if (c == '(')
+					t->lines = s[i + 2] == '0';
 				i += 3;
 			} else {
 				if (c == '7')
@@ -893,7 +913,7 @@ margins(Widget *w)
 static void
 show(Widget *w)
 {
-	if (editing || !w->text || !*w->text)
+	if (editing || !nouts || !w->text || !*w->text)
 		return;
 	if (!w->surf.s) {
 		w->surf.paint = paint_widget;
@@ -957,6 +977,7 @@ run(Widget *w)
 	}
 	if (w->pid == 0) {
 		sigset_t none;
+		setpgid(0, 0); /* a group of its own: a | b stops as one */
 		sigemptyset(&none);
 		sigprocmask(SIG_SETMASK, &none, NULL);
 		signal(SIGCHLD, SIG_DFL);
@@ -970,6 +991,7 @@ run(Widget *w)
 		execl("/bin/sh", "sh", "-c", w->cmd, (char *)NULL);
 		_exit(127);
 	}
+	setpgid(w->pid, w->pid); /* here too: whichever comes first */
 	close(p[1]);
 	w->fd = p[0];
 	fcntl(w->fd, F_SETFL, O_NONBLOCK);
@@ -1021,14 +1043,30 @@ readout(Widget *w)
 			outs[i].edit.dirty = true;
 }
 
+/* stop its command, with everything the command started */
+static void
+stop(Widget *w)
+{
+	if (w->fd >= 0)
+		close(w->fd); /* a `term` one gets SIGHUP from its terminal */
+	if (w->pid > 0)
+		kill(-w->pid, SIGTERM);
+	w->fd = -1;
+	w->pid = 0;
+}
+
+static void
+stopall(void)
+{
+	for (int i = 0; i < nws; i++)
+		stop(&ws[i]);
+}
+
 static void
 widget_free(Widget *w)
 {
 	surf_free(&w->surf);
-	if (w->fd >= 0)
-		close(w->fd); /* a `term` one gets SIGHUP from its terminal */
-	if (w->pid > 0)
-		kill(w->tcols > 0 ? -w->pid : w->pid, SIGTERM);
+	stop(w);
 	term_free(&w->term);
 	free(w->cmd);
 	free(w->text);
@@ -1082,8 +1120,9 @@ word(const char **p, char *buf, size_t size)
 static bool
 parseline(const char *line, Widget *w, char *err, size_t errsize)
 {
+	static const char *const keys[] = { "on", "every", "term", "at" };
 	char buf[4096], *t;
-	const char *p = line;
+	const char *p = line, *key;
 
 	if (!word(&p, buf, sizeof buf))
 		return false;
@@ -1100,21 +1139,33 @@ parseline(const char *line, Widget *w, char *err, size_t errsize)
 	w->anchor = T | L;
 	w->mx = w->my = gap;
 	while ((t = word(&p, buf, sizeof buf))) {
-		if (!strcmp(t, "on") && (t = word(&p, buf, sizeof buf))) {
+		key = NULL;
+		for (size_t i = 0; i < LEN(keys); i++)
+			if (!strcmp(t, keys[i]))
+				key = keys[i];
+		if (!key) {
+			snprintf(err, errsize, "\"%s\" does not belong here", t);
+			return false;
+		}
+		if (!(t = word(&p, buf, sizeof buf))) {
+			snprintf(err, errsize, "nothing after \"%s\"", key);
+			return false;
+		}
+		if (!strcmp(key, "on")) {
 			if (strlen(t) >= sizeof w->output) {
 				snprintf(err, errsize, "the output name is too long");
 				return false;
 			}
 			memcpy(w->output, t, strlen(t) + 1);
-		} else if (!strcmp(t, "every") && (t = word(&p, buf, sizeof buf))) {
+		} else if (!strcmp(key, "every")) {
 			w->every = atoi(t);
-		} else if (!strcmp(t, "term") && (t = word(&p, buf, sizeof buf))) {
+		} else if (!strcmp(key, "term")) {
 			if (sscanf(t, "%dx%d", &w->tcols, &w->trows) != 2 || w->tcols < 1 || w->trows < 1 ||
 			    w->tcols > MAXCOLS || w->trows > MAXROWS) {
 				snprintf(err, errsize, "term: COLUMNSxROWS, like 40x10");
 				return false;
 			}
-		} else if (!strcmp(t, "at") && (t = word(&p, buf, sizeof buf))) {
+		} else { /* at */
 			size_t i;
 			for (i = 0; i < LEN(anchors) && strcmp(anchors[i].name, t); i++)
 				;
@@ -1129,29 +1180,38 @@ parseline(const char *line, Widget *w, char *err, size_t errsize)
 				if (word(&q, buf, sizeof buf) && sscanf(buf, "%d,%d", &w->mx, &w->my) == 2)
 					p = q;
 			}
-		} else {
-			snprintf(err, errsize, "\"%s\" does not belong here", t);
-			return false;
 		}
 	}
 	return true;
 }
 
+/* what word() reads back as s */
+static void
+quote(char *q, size_t size, const char *s)
+{
+	size_t n = 0;
+	q[n++] = '"';
+	for (; *s && n + 3 < size; s++) {
+		if (*s == '"' || *s == '\\')
+			q[n++] = '\\';
+		q[n++] = *s;
+	}
+	q[n++] = '"';
+	q[n] = 0;
+}
+
 static void
 fmtline(const Widget *w, char *s, size_t size)
 {
-	char cmd[4096];
-	size_t n = 0;
+	char cmd[4096], name[2 * sizeof w->name + 3], output[2 * sizeof w->output + 3];
 	int k;
-	for (const char *c = w->cmd; *c && n + 2 < sizeof cmd; c++) {
-		if (*c == '"' || *c == '\\')
-			cmd[n++] = '\\';
-		cmd[n++] = *c;
-	}
-	cmd[n] = 0;
-	k = snprintf(s, size, "%s \"%s\"", w->name, cmd);
+	quote(cmd, sizeof cmd, w->cmd);
+	quote(name, sizeof name, w->name);
+	quote(output, sizeof output, w->output);
+	/* quotes only where a plain word would not do */
+	k = snprintf(s, size, "%s %s", !*w->name || *w->name == '#' || strpbrk(w->name, " \t\"") ? name : w->name, cmd);
 	if (*w->output && k >= 0 && (size_t)k < size)
-		k += snprintf(s + k, size - k, " on %s", w->output);
+		k += snprintf(s + k, size - k, " on %s", strpbrk(w->output, " \t\"") ? output : w->output);
 	if (k >= 0 && (size_t)k < size)
 		k += snprintf(s + k, size - k, " at %s %d,%d", anchorname(w->anchor), w->mx, w->my);
 	if (w->every > 0 && k >= 0 && (size_t)k < size)
@@ -1165,6 +1225,16 @@ static const char example[] =
 	"# PLACE: top-left top top-right left center right bottom-left bottom bottom-right;\n"
 	"# X,Y: how far from those edges. `desk edit` moves them with the mouse.\n"
 	"fetch \"microfetch\" at top-left 40,40\n";
+
+/* somebody else has written the file since */
+static bool
+filechanged(void)
+{
+	struct stat st;
+	return stat(cfgpath, &st) == 0 && (st.st_dev != seen.st_dev || st.st_ino != seen.st_ino ||
+		st.st_size != seen.st_size || st.st_mtim.tv_sec != seen.st_mtim.tv_sec ||
+		st.st_mtim.tv_nsec != seen.st_mtim.tv_nsec);
+}
 
 static void
 load(void)
@@ -1197,6 +1267,7 @@ load(void)
 		if (!(f = fopen(cfgpath, "r")))
 			return;
 	}
+	fstat(fileno(f), &seen);
 	while ((n = getline(&line, &cap, f)) >= 0) {
 		Widget *w = &ws[nws];
 		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
@@ -1237,7 +1308,8 @@ load(void)
 static void
 save(void)
 {
-	char real[PATH_MAX], tmp[PATH_MAX + 8], buf[8192];
+	char real[PATH_MAX], tmp[PATH_MAX + 8], bak[PATH_MAX + 8], buf[8192];
+	struct stat st;
 	FILE *f;
 	int fd;
 
@@ -1264,10 +1336,21 @@ save(void)
 	for (int i = 0; i < nlines; i++)
 		if (lines[i]) /* NULL: a deleted widget */
 			fprintf(f, "%s\n", lines[i]);
-	if (fflush(f) != 0 || fsync(fd) != 0 || fclose(f) != 0 || rename(tmp, real) < 0) {
-		fprintf(stderr, "desk: could not save %s: %s\n", real, strerror(errno));
-		unlink(tmp);
+	if (fflush(f) != 0 || fsync(fd) != 0 || fstat(fd, &st) < 0 || fclose(f) != 0)
+		goto fail;
+	if (filechanged()) { /* while it was being edited here: keep that one too */
+		snprintf(bak, sizeof bak, "%s.bak", real);
+		if (rename(real, bak) < 0)
+			goto fail;
+		fprintf(stderr, "desk: %s was changed meanwhile, that version is now %s\n", real, bak);
 	}
+	if (rename(tmp, real) < 0)
+		goto fail;
+	seen = st;
+	return;
+fail:
+	fprintf(stderr, "desk: could not save %s: %s\n", real, strerror(errno));
+	unlink(tmp);
 }
 
 /* ----------------------------------------------------------- edit mode */
@@ -1417,6 +1500,8 @@ enter_edit(void)
 {
 	if (editing || !nouts)
 		return;
+	if (filechanged())
+		load(); /* or saving would undo what was changed there */
 	editing = true;
 	for (int i = 0; i < nws; i++)
 		surf_free(&ws[i].surf);
@@ -1523,12 +1608,7 @@ done_typing(void)
 		sel = w;
 	} else {
 		/* the old run stops, the new one starts */
-		if (w->fd >= 0)
-			close(w->fd);
-		if (w->pid > 0)
-			kill(w->tcols > 0 ? -w->pid : w->pid, SIGTERM);
-		w->fd = -1;
-		w->pid = 0;
+		stop(w);
 		free(w->cmd);
 		w->cmd = xstrdup(ibuf[0]);
 	}
@@ -1940,8 +2020,11 @@ o_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r
 static void
 o_done(void *d, struct wl_output *o)
 {
-	(void)d;
+	Output *out = d;
 	(void)o;
+	if (started && !out->known)
+		rebuild = true; /* a screen was plugged in, and its name is here */
+	out->known = true;
 }
 
 static void
@@ -1995,8 +2078,6 @@ reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uin
 		o->scale = 1;
 		o->wo = wl_registry_bind(r, name, &wl_output_interface, v < 4 ? v : 4);
 		wl_output_add_listener(o->wo, &out_listener, o);
-		if (started)
-			rebuild = true; /* a screen was plugged in */
 	}
 }
 
@@ -2011,12 +2092,17 @@ reg_remove(void *d, struct wl_registry *r, uint32_t name)
 		for (int j = 0; j < nws; j++) {
 			if (ws[j].on == &outs[i])
 				ws[j].on = NULL;
+			else if (ws[j].on > &outs[i])
+				ws[j].on--;
 			surf_free(&ws[j].surf);
 		}
-		surf_free(&outs[i].edit);
+		for (int j = 0; j < nouts; j++)
+			surf_free(&outs[j].edit);
 		wl_output_release(outs[i].wo);
 		memmove(&outs[i], &outs[i + 1], (size_t)(nouts - i - 1) * sizeof *outs);
 		nouts--;
+		for (int j = i; j < nouts; j++) /* they have moved */
+			wl_output_set_user_data(outs[j].wo, &outs[j]);
 		rebuild = true;
 		return;
 	}
@@ -2130,6 +2216,7 @@ main(int argc, char *argv[])
 	one = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
 	mcr = cairo_create(one);
 	load();
+	atexit(stopall);
 
 	for (;;) {
 		struct pollfd pfd[4 + MAXW];

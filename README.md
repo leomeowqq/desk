@@ -47,7 +47,8 @@ clock "tty-clock -c" at top-right 40,40 term 50x12
 - `1`-`9`: put it in a place like the numpad keys (`7` top-left, `5` the
   middle, `3` bottom-right);
 - arrows: 1 px, with `Shift` 10 px;
-- `Enter`: save to the file, `Esc`: cancel.
+- `Enter`: save to the file, `Esc`: cancel. If the file was changed elsewhere
+  while you were editing, that version is kept as `widgets.bak`.
 
 ## Settings
 
