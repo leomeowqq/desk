@@ -76,7 +76,8 @@ typedef struct {
 	struct zwlr_layer_surface_v1 *ls;
 	Buf buf[2];
 	int w, h, scale;
-	bool configured, dirty, waiting;
+	bool configured, dirty;
+	struct wl_callback *frame; /* drawn, and not shown yet */
 	void (*paint)(void *owner, cairo_t *cr, int w, int h);
 	void *owner;
 } Surf;
@@ -126,7 +127,8 @@ typedef struct {
 	int fd;
 	char *out;
 	size_t outlen;
-	time_t next;
+	time_t next;             /* when to run it; 1 = now, 0 = not again */
+	bool again;              /* `desk run` came while it was running */
 	Output *on;
 	Surf surf;
 } Widget;
@@ -793,7 +795,7 @@ frame_done(void *data, struct wl_callback *cb, uint32_t t)
 {
 	(void)t;
 	wl_callback_destroy(cb);
-	((Surf *)data)->waiting = false;
+	((Surf *)data)->frame = NULL;
 }
 
 static const struct wl_callback_listener frame_listener = { .done = frame_done };
@@ -804,9 +806,8 @@ draw(Surf *s)
 	int bw = s->w * s->scale, bh = s->h * s->scale;
 	Buf *b;
 	cairo_t *cr;
-	struct wl_callback *cb;
 
-	if (!s->configured || s->waiting || s->w <= 0 || s->h <= 0 || !(b = getbuf(s->buf, bw, bh)))
+	if (!s->configured || s->frame || s->w <= 0 || s->h <= 0 || !(b = getbuf(s->buf, bw, bh)))
 		return;
 	cr = cairo_create(b->cs);
 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -820,9 +821,8 @@ draw(Surf *s)
 	wl_surface_set_buffer_scale(s->s, s->scale);
 	wl_surface_attach(s->s, b->wb, 0, 0);
 	wl_surface_damage_buffer(s->s, 0, 0, bw, bh);
-	cb = wl_surface_frame(s->s);
-	wl_callback_add_listener(cb, &frame_listener, s);
-	s->waiting = true;
+	s->frame = wl_surface_frame(s->s);
+	wl_callback_add_listener(s->frame, &frame_listener, s);
 	wl_surface_commit(s->s);
 	b->busy = true;
 	s->dirty = false;
@@ -880,15 +880,18 @@ surf_new(Surf *s, Output *o, uint32_t lay, const char *ns, int w, int h, unsigne
 static void
 surf_free(Surf *s)
 {
+	if (s->frame)
+		wl_callback_destroy(s->frame);
 	if (s->ls)
 		zwlr_layer_surface_v1_destroy(s->ls);
 	if (s->s)
 		wl_surface_destroy(s->s);
 	buf_free(&s->buf[0]);
 	buf_free(&s->buf[1]);
+	s->frame = NULL;
 	s->ls = NULL;
 	s->s = NULL;
-	s->configured = s->dirty = s->waiting = false;
+	s->configured = s->dirty = false;
 }
 
 /* ------------------------------------------------------------- widgets */
@@ -909,12 +912,17 @@ margins(Widget *w)
 		w->anchor & B ? w->my : 0, w->anchor & L ? w->mx : 0);
 }
 
-/* on the desktop as it is now: a new size, a new place, or just new text */
+/* on the desktop as it is now: a new size, a new place, or just new text;
+ * nothing to say, no box */
 static void
 show(Widget *w)
 {
-	if (editing || !nouts || !w->text || !*w->text)
+	if (editing || !nouts)
 		return;
+	if (!w->text || !*w->text) {
+		surf_free(&w->surf);
+		return;
+	}
 	if (!w->surf.s) {
 		w->surf.paint = paint_widget;
 		w->surf.owner = w;
@@ -998,6 +1006,17 @@ run(Widget *w)
 	w->outlen = 0;
 }
 
+/* its command has ended: when is the next time */
+static void
+ended(Widget *w)
+{
+	close(w->fd);
+	w->fd = -1;
+	w->pid = 0; /* SIGCHLD is ignored: no zombies */
+	w->next = w->again ? 1 : w->every > 0 ? time(NULL) + w->every : 0;
+	w->again = false;
+}
+
 /* the command's output: more of it, or the end */
 static void
 readout(Widget *w)
@@ -1012,10 +1031,7 @@ readout(Widget *w)
 		if (n < 0 && (errno == EAGAIN || errno == EINTR))
 			return;
 		/* it has ended (EIO from a terminal): the last screen stays */
-		close(w->fd);
-		w->fd = -1;
-		w->pid = 0;
-		w->next = w->every > 0 ? time(NULL) + w->every : 0;
+		ended(w);
 		return;
 	}
 	while ((n = read(w->fd, tmp, sizeof tmp)) > 0) {
@@ -1031,10 +1047,7 @@ readout(Widget *w)
 	}
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
-	close(w->fd);
-	w->fd = -1;
-	w->pid = 0; /* SIGCHLD is ignored: no zombies */
-	w->next = w->every > 0 ? time(NULL) + w->every : 0;
+	ended(w);
 	setoutput(w, w->out ? w->out : "", w->outlen);
 	measure(w);
 	show(w);
@@ -1053,6 +1066,7 @@ stop(Widget *w)
 		kill(-w->pid, SIGTERM);
 	w->fd = -1;
 	w->pid = 0;
+	w->again = false;
 }
 
 static void
@@ -2112,7 +2126,7 @@ static const struct wl_registry_listener reg_listener = { .global = reg_global, 
 
 /* ---------------------------------------------------------------- main */
 
-/* the running desk listens here: `desk edit`, `desk reload`, `desk quit` */
+/* the running desk listens here: `desk edit`, `desk run NAME`... */
 static void
 sockname(struct sockaddr_un *a, socklen_t *len)
 {
@@ -2123,20 +2137,48 @@ sockname(struct sockaddr_un *a, socklen_t *len)
 }
 
 static int
-tell(const char *what)
+tell(const char *what, const char *name)
 {
 	struct sockaddr_un a;
 	socklen_t len;
+	char buf[128];
+	ssize_t n;
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	sockname(&a, &len);
 	if (fd < 0 || connect(fd, (struct sockaddr *)&a, len) < 0) {
 		fprintf(stderr, "desk: not running\n");
 		return 1;
 	}
-	if (write(fd, what, strlen(what)) < 0)
+	snprintf(buf, sizeof buf, name ? "%s %s" : "%s", what, name);
+	if (write(fd, buf, strlen(buf)) < 0)
 		return 1;
+	if (name) { /* was there such a widget? */
+		n = read(fd, buf, sizeof buf);
+		if (n < 2 || memcmp(buf, "ok", 2)) {
+			fprintf(stderr, n > 0 ? "desk: no widget \"%s\"\n" : "desk: no answer about \"%s\"\n", name);
+			return 1;
+		}
+	}
 	close(fd);
 	return 0;
+}
+
+/* `desk run NAME`: now, or once more after the run that is going on; a
+ * `term` program that is still drawing is left alone */
+static bool
+runnow(const char *name)
+{
+	bool found = false;
+	for (int i = 0; i < nws; i++) {
+		if (strcmp(ws[i].name, name))
+			continue;
+		found = true;
+		if (!ws[i].pid)
+			ws[i].next = 1;
+		else if (!ws[i].tcols)
+			ws[i].again = true;
+	}
+	return found;
 }
 
 static void
@@ -2153,7 +2195,7 @@ command(const char *c)
 static void
 usage(void)
 {
-	fputs("usage: desk [edit | reload | quit]\n", stderr);
+	fputs("usage: desk [edit | run NAME | reload | quit]\n", stderr);
 	exit(1);
 }
 
@@ -2171,8 +2213,10 @@ main(int argc, char *argv[])
 	if (argc == 2) {
 		if (strcmp(argv[1], "edit") && strcmp(argv[1], "reload") && strcmp(argv[1], "quit"))
 			usage();
-		return tell(argv[1]);
+		return tell(argv[1], NULL);
 	}
+	if (argc == 3 && !strcmp(argv[1], "run"))
+		return tell(argv[1], argv[2]);
 	if (argc > 2)
 		usage();
 
@@ -2295,11 +2339,16 @@ main(int argc, char *argv[])
 		}
 		if (pfd[2].revents & POLLIN) {
 			int c;
-			while ((c = accept4(lsock, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
-				char buf[32] = { 0 };
+			/* after a reload the rest waits for the new widgets */
+			while (!rebuild && (c = accept4(lsock, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+				char buf[128] = { 0 };
 				struct pollfd cp = { .fd = c, .events = POLLIN };
-				if (poll(&cp, 1, 500) > 0 && read(c, buf, sizeof buf - 1) > 0)
-					command(buf);
+				if (poll(&cp, 1, 500) > 0 && read(c, buf, sizeof buf - 1) > 0) {
+					if (!strncmp(buf, "run ", 4))
+						send(c, runnow(buf + 4) ? "ok" : "no", 2, MSG_NOSIGNAL);
+					else
+						command(buf);
+				}
 				close(c);
 			}
 		}

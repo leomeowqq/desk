@@ -12,6 +12,7 @@ Most of this code was written by Claude Opus (Anthropic), not by me.
 ```sh
 desk          # start; the widgets are in ~/.config/desk/widgets
 desk edit     # move them (again = save)
+desk run cow  # run the command of one widget now
 desk reload   # read the file again
 desk quit
 ```
@@ -30,9 +31,21 @@ clock "tty-clock -c" at top-right 40,40 term 50x12
 - `on OUTPUT`: the screen (`niri msg outputs`); without it, the compositor picks;
 - `at PLACE X,Y`: `top-left top top-right left center right bottom-left
   bottom bottom-right`, and how far from those edges;
-- `every SECONDS`: run it again; without it, it runs once;
+- `every SECONDS`: run it again; without it, it runs once, and then on
+  `desk run NAME`;
 - `term COLUMNSxROWS`: for a program that keeps drawing (tty-clock, btop):
   it runs in a terminal of this size, the box shows that terminal.
+
+A command that prints nothing has no box, until it prints something.
+
+`desk run NAME` updates a widget when something happens, from a key, a hook
+or a script:
+
+```sh
+playerctl -F metadata title | while read -r _; do desk run song; done
+```
+
+If the command is still running, it runs once more when it ends.
 
 ## Edit mode
 
