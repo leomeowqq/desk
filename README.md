@@ -27,7 +27,8 @@ cow "fortune -s | cowsay" at bottom-right 40,40 every 1800
 clock "tty-clock -c" at top-right 40,40 term 50x12
 ```
 
-- `NAME "COMMAND"`: the command runs with `sh -c`;
+- `NAME "COMMAND"`: the command runs with `sh -c`; in the quotes write `\"`
+  for `"` and `\\` for `\`, any other `\` stays as it is;
 - `on OUTPUT`: the screen (`niri msg outputs`); without it, the compositor picks;
 - `at PLACE X,Y`: `top-left top top-right left center right bottom-left
   bottom bottom-right`, and how far from those edges;

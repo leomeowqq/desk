@@ -46,6 +46,7 @@
 #define MAXOUTB (256 * 1024) /* what a command may print */
 #define ERRLINES 3           /* the end of what a command complains about */
 #define ERRCOLS 80
+#define MAXCMD  4096         /* a command, with its end */
 #define MAXROWS 300          /* a growing screen */
 #define MAXCOLS 400
 #define WIDE    0xffffffffu  /* a cell that is the right half of a wide character */
@@ -169,7 +170,7 @@ static Output *pout;      /* the output the pointer is on */
 static double px, py;
 static uint32_t pserial;
 static Widget *sel;
-static bool dragging;
+static bool dragging, moved; /* moved: it is a drag, not a click */
 static double offx, offy;
 static int dragx, dragy, snapx = -1, snapy = -1;
 static bool shift, ctrl;
@@ -178,12 +179,14 @@ static uint32_t rep_key;
 static uint32_t lastclick;
 static Widget *lastw;
 
+static char note[PATH_MAX + 200]; /* instead of the keys: why it was not saved */
+
 /* typing a command: n a new widget, e (or a double click) the chosen one */
 static bool typing;
 static Widget *target;    /* NULL: a new one */
 static Output *tout;      /* where a new one goes */
 static int field;         /* 0 the command, 1 every how many seconds, 2 the terminal size */
-static char ibuf[3][1024];
+static char ibuf[3][MAXCMD];
 
 static struct xkb_context *xctx;
 static struct xkb_keymap *xkm;
@@ -500,6 +503,22 @@ csi(Term *t, char priv, const int *v, int nv, char f)
 	t->x = t->x < 0 ? 0 : t->fixed && t->x >= t->cols ? t->cols - 1 : t->x;
 }
 
+/* a:b:c -> what sgr() knows: a colour (38:2::R:G:B, 38:5:N) as if it had
+ * semicolons and no colour space, of others (4:3, a wavy line) only a */
+static int
+subparams(int *v, int from, int nv)
+{
+	if (nv - from < 2)
+		return nv;
+	if (v[from] != 38 && v[from] != 48)
+		return from + 1;
+	if (v[from + 1] == 2 && nv - from >= 6) {
+		memmove(&v[from + 2], &v[from + 3], 3 * sizeof *v);
+		return from + 5;
+	}
+	return nv;
+}
+
 /* bytes onto the screen; an escape or a character cut by the end of
  * them waits in t->part for the next ones */
 static void
@@ -520,22 +539,27 @@ feed(Term *t, const char *in, size_t n)
 				goto cut;
 			c = s[i + 1];
 			if (c == '[') {
-				int v[32] = { 0 }, nv = 0, cur = 0;
+				int v[32] = { 0 }, nv = 0, cur = 0, group = 0; /* group: where a:b:c began */
 				bool any = false;
 				char priv = 0;
 				size_t j = i + 2;
 				for (; j < len && (s[j] < 0x40 || s[j] > 0x7e); j++) {
 					if (s[j] >= '0' && s[j] <= '9')
-						cur = cur * 10 + (s[j] - '0'), any = true;
-					else if (s[j] == ';' && nv < 31)
+						cur = cur < 1000 ? cur * 10 + (s[j] - '0') : 9999, any = true;
+					else if ((s[j] == ';' || s[j] == ':') && nv < 31) {
 						v[nv++] = cur, cur = 0, any = true;
+						if (s[j] == ';')
+							group = nv = subparams(v, group, nv);
+					}
 					else if (s[j] == '?' || s[j] == '>' || s[j] == '=')
 						priv = (char)s[j];
 				}
 				if (j >= len)
 					goto cut;
-				if (any && nv < 32)
+				if (any && nv < 32) {
 					v[nv++] = cur;
+					nv = subparams(v, group, nv);
+				}
 				csi(t, priv, v, nv, (char)s[j]);
 				i = j + 1;
 			} else if (c == ']' || c == 'P' || c == '_') { /* a title and such: up to BEL or ESC \ */
@@ -589,14 +613,17 @@ feed(Term *t, const char *in, size_t n)
 		}
 		{
 			int k = c < 0x80 ? 1 : c >> 5 == 6 ? 2 : c >> 4 == 14 ? 3 : c >> 3 == 30 ? 4 : 0;
+			int have = 1; /* a cut one ends where the next begins */
 			gunichar ch;
-			if (k == 0) {
+			while (have < k && i + (size_t)have < len && (s[i + (size_t)have] & 0xc0) == 0x80)
+				have++;
+			if (have < k && i + (size_t)have == len)
+				goto cut;
+			if (have != k) {
 				put(t, 0xfffd);
-				i++;
+				i += (size_t)have;
 				continue;
 			}
-			if (i + (size_t)k > len)
-				goto cut;
 			ch = g_utf8_get_char_validated((const char *)s + i, k);
 			put(t, ch == (gunichar)-1 || ch == (gunichar)-2 ? 0xfffd : ch);
 			i += (size_t)k;
@@ -1178,7 +1205,8 @@ anchorname(unsigned a)
 	return "top-left";
 }
 
-/* the next word or "quoted string"; NULL at the end */
+/* the next word or "quoted string" (\" and \\ in it are " and \, any other
+ * \ is itself); NULL at the end */
 static char *
 word(const char **p, char *buf, size_t size)
 {
@@ -1190,7 +1218,7 @@ word(const char **p, char *buf, size_t size)
 		return NULL;
 	if (*s == '"') {
 		for (s++; *s && *s != '"'; s++) {
-			if (*s == '\\' && s[1])
+			if (*s == '\\' && (s[1] == '"' || s[1] == '\\'))
 				s++;
 			if (n + 1 < size)
 				buf[n++] = *s;
@@ -1211,7 +1239,7 @@ static bool
 parseline(const char *line, Widget *w, char *err, size_t errsize)
 {
 	static const char *const keys[] = { "on", "every", "term", "at" };
-	char buf[4096], *t;
+	char buf[MAXCMD], *t;
 	const char *p = line, *key;
 
 	if (!word(&p, buf, sizeof buf))
@@ -1223,6 +1251,10 @@ parseline(const char *line, Widget *w, char *err, size_t errsize)
 	memcpy(w->name, buf, strlen(buf) + 1);
 	if (!(t = word(&p, buf, sizeof buf))) {
 		snprintf(err, errsize, "no command after the name");
+		return false;
+	}
+	if (strlen(t) == sizeof buf - 1) {
+		snprintf(err, errsize, "the command is too long");
 		return false;
 	}
 	w->cmd = xstrdup(t);
@@ -1293,7 +1325,7 @@ quote(char *q, size_t size, const char *s)
 static void
 fmtline(const Widget *w, char *s, size_t size)
 {
-	char cmd[4096], name[2 * sizeof w->name + 3], output[2 * sizeof w->output + 3];
+	char cmd[2 * MAXCMD + 3], name[2 * sizeof w->name + 3], output[2 * sizeof w->output + 3];
 	int k;
 	quote(cmd, sizeof cmd, w->cmd);
 	quote(name, sizeof name, w->name);
@@ -1396,10 +1428,10 @@ load(void)
 }
 
 /* the places back into the file; other lines stay as they are */
-static void
+static bool
 save(void)
 {
-	char real[PATH_MAX], tmp[PATH_MAX + 8], bak[PATH_MAX + 8], buf[8192];
+	char real[PATH_MAX], tmp[PATH_MAX + 8], bak[PATH_MAX + 8], buf[2 * MAXCMD + 500];
 	struct stat st;
 	FILE *f;
 	int fd;
@@ -1421,8 +1453,8 @@ save(void)
 		snprintf(real, sizeof real, "%s", cfgpath);
 	snprintf(tmp, sizeof tmp, "%s.tmp", real);
 	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0 || !(f = fdopen(fd, "w"))) {
-		fprintf(stderr, "desk: could not save %s: %s\n", real, strerror(errno));
-		return;
+		snprintf(note, sizeof note, "could not save %s: %s    esc cancel", real, strerror(errno));
+		return false;
 	}
 	for (int i = 0; i < nlines; i++)
 		if (lines[i]) /* NULL: a deleted widget */
@@ -1438,10 +1470,11 @@ save(void)
 	if (rename(tmp, real) < 0)
 		goto fail;
 	seen = st;
-	return;
+	return true;
 fail:
-	fprintf(stderr, "desk: could not save %s: %s\n", real, strerror(errno));
+	snprintf(note, sizeof note, "could not save %s: %s    esc cancel", real, strerror(errno));
 	unlink(tmp);
+	return false;
 }
 
 /* ----------------------------------------------------------- edit mode */
@@ -1571,12 +1604,12 @@ paint_edit(void *owner, cairo_t *cr, int W, int H)
 			guide(cr, 0, gy[snapy] + 0.5, W, gy[snapy] + 0.5);
 	}
 	if (typing && o == tout) {
-		char s[3300];
+		char s[3 * MAXCMD + 100];
 		snprintf(s, sizeof s, "command  %s%s     every  %s%s     term  %s%s", ibuf[0], field == 0 ? "\u258f" : "",
 		         ibuf[1], field == 1 ? "\u258f" : "", ibuf[2], field == 2 ? "\u258f" : "");
 		bar(cr, W, H, s, true);
 	} else if (!typing) {
-		bar(cr, W, H, "n new    e edit    del delete    1-9 place    enter save    esc cancel", false);
+		bar(cr, W, H, *note ? note : "n new    e edit    del delete    1-9 place    enter save    esc cancel", false);
 	}
 }
 
@@ -1613,7 +1646,13 @@ leave_edit(bool keep)
 {
 	if (!editing)
 		return;
+	if (keep && !save()) { /* stay: nothing is lost yet */
+		fprintf(stderr, "desk: %s\n", note);
+		redraw_edit();
+		return;
+	}
 	editing = false;
+	*note = 0;
 	dragging = false;
 	typing = false;
 	sel = lastw = NULL;
@@ -1621,7 +1660,6 @@ leave_edit(bool keep)
 	for (int i = 0; i < nouts; i++)
 		surf_free(&outs[i].edit);
 	if (keep) {
-		save();
 		for (int i = 0; i < nws; i++)
 			show(&ws[i]);
 	} else {
@@ -1785,8 +1823,12 @@ p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 	py = wl_fixed_to_double(y);
 	if (dragging && sel && pout) {
 		int W = pout->edit.w, H = pout->edit.h;
-		dragx = (int)(px - offx);
-		dragy = (int)(py - offy);
+		int x = (int)(px - offx), y = (int)(py - offy);
+		if (!moved && abs(x - dragx) < 4 && abs(y - dragy) < 4)
+			return;
+		moved = true;
+		dragx = x;
+		dragy = y;
 		dragx = dragx < 0 ? 0 : dragx > W - sel->w ? W - sel->w : dragx;
 		dragy = dragy < 0 ? 0 : dragy > H - sel->h ? H - sel->h : dragy;
 		snapx = pull(&dragx, sel->w, W);
@@ -1821,6 +1863,7 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 				lastclick = t;
 				sel = w;
 				dragging = true;
+				moved = false;
 				dragx = x;
 				dragy = y;
 				offx = px - x;
@@ -1832,7 +1875,8 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 		}
 	} else if (dragging) {
 		dragging = false;
-		setplace(sel, dragx, dragy, snapx, snapy, pout->edit.w, pout->edit.h);
+		if (moved)
+			setplace(sel, dragx, dragy, snapx, snapy, pout->edit.w, pout->edit.h);
 		cursor("default");
 	}
 	redraw_edit();
@@ -1950,6 +1994,7 @@ press(uint32_t key)
 	int x, y, step = shift ? 10 : 1;
 	if (!editing)
 		return;
+	*note = 0;
 	if (typing) {
 		type_key(key);
 		redraw_edit();
@@ -1995,7 +2040,9 @@ press(uint32_t key)
 		place_xy(sel, o->edit.w, o->edit.h, &x, &y);
 		x += key == KEY_LEFT ? -step : key == KEY_RIGHT ? step : 0;
 		y += key == KEY_UP ? -step : key == KEY_DOWN ? step : 0;
-		setplace(sel, x, y, -1, -1, o->edit.w, o->edit.h);
+		/* what is in the middle stays there when it moves the other way */
+		setplace(sel, x, y, sel->anchor & (L | R) || key == KEY_LEFT || key == KEY_RIGHT ? -1 : 1,
+		         sel->anchor & (T | B) || key == KEY_UP || key == KEY_DOWN ? -1 : 1, o->edit.w, o->edit.h);
 	}
 	redraw_edit();
 }
@@ -2019,8 +2066,9 @@ repeat(uint32_t key)
 	rep_key = key;
 	if (key && rep_rate > 0) {
 		t.it_value.tv_sec = rep_delay / 1000;
-		t.it_value.tv_nsec = rep_delay % 1000 * 1000000L;
-		t.it_interval.tv_nsec = 1000000000L / rep_rate;
+		t.it_value.tv_nsec = rep_delay % 1000 * 1000000L + 1; /* 0 would mean never */
+		t.it_interval.tv_sec = 1 / rep_rate;
+		t.it_interval.tv_nsec = 1000000000L / rep_rate % 1000000000L;
 	}
 	if (rep_fd >= 0)
 		timerfd_settime(rep_fd, 0, &t, NULL);
@@ -2074,10 +2122,21 @@ seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) {
 		ptr = wl_seat_get_pointer(s);
 		wl_pointer_add_listener(ptr, &ptr_listener, NULL);
+	} else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { /* unplugged; it may come back */
+		wl_pointer_release(ptr);
+		ptr = NULL;
+		pout = NULL;
+		dragging = false;
+		redraw_edit();
 	}
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) {
 		kbd = wl_seat_get_keyboard(s);
 		wl_keyboard_add_listener(kbd, &kbd_listener, NULL);
+	} else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) {
+		wl_keyboard_release(kbd);
+		kbd = NULL;
+		shift = ctrl = false;
+		repeat(0);
 	}
 }
 
@@ -2156,7 +2215,7 @@ reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uin
 	} else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
 		layer = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, v < 4 ? v : 4);
 	} else if (!strcmp(iface, wl_seat_interface.name) && !seat) {
-		seat = wl_registry_bind(r, name, &wl_seat_interface, v < 3 ? v : 3);
+		seat = wl_registry_bind(r, name, &wl_seat_interface, v < 4 ? v : 4);
 		wl_seat_add_listener(seat, &seat_listener, NULL);
 	} else if (!strcmp(iface, wl_output_interface.name) && nouts < MAXOUT) {
 		Output *o = &outs[nouts++];
@@ -2351,7 +2410,8 @@ main(int argc, char *argv[])
 			if (!w->pid && w->next && w->next <= now)
 				run(w);
 			if (!w->pid && w->next) {
-				int ms = (int)(w->next - now) * 1000;
+				time_t left = w->next - now;
+				int ms = left > 86400 ? 86400000 : (int)left * 1000; /* days: look again tomorrow */
 				if (timeout < 0 || ms < timeout)
 					timeout = ms < 0 ? 0 : ms;
 			}
@@ -2419,7 +2479,11 @@ main(int argc, char *argv[])
 			while (!rebuild && (c = accept4(lsock, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
 				char buf[128] = { 0 };
 				struct pollfd cp = { .fd = c, .events = POLLIN };
-				if (poll(&cp, 1, 500) > 0 && read(c, buf, sizeof buf - 1) > 0) {
+				struct ucred who;
+				socklen_t wlen = sizeof who;
+				/* only from the same user */
+				if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &who, &wlen) == 0 && who.uid == getuid() &&
+				    poll(&cp, 1, 500) > 0 && read(c, buf, sizeof buf - 1) > 0) {
 					if (!strncmp(buf, "run ", 4))
 						send(c, runnow(buf + 4) ? "ok" : "no", 2, MSG_NOSIGNAL);
 					else
