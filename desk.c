@@ -254,6 +254,13 @@ addattr(PangoAttrList *al, PangoAttribute *a, size_t from, size_t to)
 	pango_attr_list_insert(al, a);
 }
 
+/* fn: pango_attr_foreground_new or ..._background_new */
+static void
+addcolor(PangoAttrList *al, PangoAttribute *(*fn)(guint16, guint16, guint16), unsigned c, size_t from, size_t to)
+{
+	addattr(al, fn((c >> 16 & 255) * 257, (c >> 8 & 255) * 257, (c & 255) * 257), from, to);
+}
+
 /* ------------------------------------------------------------ terminal */
 
 /* A command's output is played onto a screen of cells, like in a
@@ -677,9 +684,9 @@ term_text(Term *t, char **text, PangoAttrList **attrs)
 				if (row[x].ch != WIDE)
 					g_string_append_unichar(g, row[x].ch ? row[x].ch : ' ');
 			if (fg >= 0)
-				addattr(al, pango_attr_foreground_new((fg >> 16 & 255) * 257, (fg >> 8 & 255) * 257, (fg & 255) * 257), from, g->len);
+				addcolor(al, pango_attr_foreground_new, (unsigned)fg, from, g->len);
 			if (bg >= 0)
-				addattr(al, pango_attr_background_new((bg >> 16 & 255) * 257, (bg >> 8 & 255) * 257, (bg & 255) * 257), from, g->len);
+				addcolor(al, pango_attr_background_new, (unsigned)bg, from, g->len);
 			if (bold)
 				addattr(al, pango_attr_weight_new(PANGO_WEIGHT_BOLD), from, g->len);
 		}
@@ -733,12 +740,11 @@ seterror(Widget *w)
 			g_string_append_c(g, '\n');
 	}
 	if (*w->text) { /* not only spaces */
-		unsigned c = ansi[8];
 		free(w->text);
 		w->text = xstrdup(g->str);
 		pango_attr_list_unref(w->attrs);
 		w->attrs = pango_attr_list_new();
-		addattr(w->attrs, pango_attr_foreground_new((c >> 16 & 255) * 257, (c >> 8 & 255) * 257, (c & 255) * 257), 0, g->len);
+		addcolor(w->attrs, pango_attr_foreground_new, ansi[8], 0, g->len);
 	}
 	g_string_free(g, TRUE);
 }
@@ -971,8 +977,7 @@ surf_free(Surf *s)
 static void
 paint_widget(void *owner, cairo_t *cr, int w, int h)
 {
-	(void)w;
-	(void)h;
+	(void)w, (void)h;
 	drawbox(cr, owner, 0, 0);
 }
 
@@ -1011,6 +1016,20 @@ show(Widget *w)
 	w->surf.dirty = true;
 }
 
+/* after the fork: become the command */
+static void
+child(const Widget *w)
+{
+	sigset_t none;
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, NULL);
+	signal(SIGCHLD, SIG_DFL);
+	setenv("TERM", "xterm-256color", 1);
+	setenv("COLORTERM", "truecolor", 1);
+	execl("/bin/sh", "sh", "-c", w->cmd, (char *)NULL);
+	_exit(127);
+}
+
 /* in a terminal of its own (`term`): it keeps drawing, the widget follows */
 static void
 runterm(Widget *w)
@@ -1021,16 +1040,8 @@ runterm(Widget *w)
 		w->pid = 0;
 		return;
 	}
-	if (w->pid == 0) {
-		sigset_t none;
-		sigemptyset(&none);
-		sigprocmask(SIG_SETMASK, &none, NULL);
-		signal(SIGCHLD, SIG_DFL);
-		setenv("TERM", "xterm-256color", 1);
-		setenv("COLORTERM", "truecolor", 1);
-		execl("/bin/sh", "sh", "-c", w->cmd, (char *)NULL);
-		_exit(127);
-	}
+	if (w->pid == 0)
+		child(w);
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	fcntl(fd, F_SETFL, O_NONBLOCK);
 	w->fd = fd;
@@ -1080,20 +1091,13 @@ run(Widget *w)
 		return;
 	}
 	if (w->pid == 0) {
-		sigset_t none;
 		setpgid(0, 0); /* a group of its own: a | b stops as one */
-		sigemptyset(&none);
-		sigprocmask(SIG_SETMASK, &none, NULL);
-		signal(SIGCHLD, SIG_DFL);
 		dup2(p[1], 1);
 		if ((nul = open("/dev/null", O_RDWR)) >= 0) {
 			dup2(nul, 0);
 			dup2(w->efd[1] >= 0 ? w->efd[1] : nul, 2);
 		}
-		setenv("TERM", "xterm-256color", 1);
-		setenv("COLORTERM", "truecolor", 1);
-		execl("/bin/sh", "sh", "-c", w->cmd, (char *)NULL);
-		_exit(127);
+		child(w);
 	}
 	setpgid(w->pid, w->pid); /* here too: whichever comes first */
 	close(p[1]);
@@ -1156,6 +1160,13 @@ readout(Widget *w)
 			outs[i].edit.dirty = true;
 }
 
+static void
+fresh(Widget *w)
+{
+	memset(w, 0, sizeof *w);
+	w->fd = w->efd[0] = w->efd[1] = -1;
+}
+
 /* stop its command, with everything the command started */
 static void
 stop(Widget *w)
@@ -1190,8 +1201,7 @@ widget_free(Widget *w)
 	free(w->out);
 	if (w->attrs)
 		pango_attr_list_unref(w->attrs);
-	memset(w, 0, sizeof *w);
-	w->fd = w->efd[0] = w->efd[1] = -1;
+	fresh(w);
 }
 
 /* ---------------------------------------------------------------- file */
@@ -1233,6 +1243,17 @@ word(const char **p, char *buf, size_t size)
 	buf[n] = 0;
 	*p = s;
 	return buf;
+}
+
+/* COLUMNSxROWS */
+static bool
+termsize(const char *s, Widget *w)
+{
+	if (sscanf(s, "%dx%d", &w->tcols, &w->trows) == 2 && w->tcols > 0 && w->trows > 0 &&
+	    w->tcols <= MAXCOLS && w->trows <= MAXROWS)
+		return true;
+	w->tcols = w->trows = 0;
+	return false;
 }
 
 static bool
@@ -1282,8 +1303,7 @@ parseline(const char *line, Widget *w, char *err, size_t errsize)
 		} else if (!strcmp(key, "every")) {
 			w->every = atoi(t);
 		} else if (!strcmp(key, "term")) {
-			if (sscanf(t, "%dx%d", &w->tcols, &w->trows) != 2 || w->tcols < 1 || w->trows < 1 ||
-			    w->tcols > MAXCOLS || w->trows > MAXROWS) {
+			if (!termsize(t, w)) {
 				snprintf(err, errsize, "term: COLUMNSxROWS, like 40x10");
 				return false;
 			}
@@ -1348,6 +1368,15 @@ static const char example[] =
 	"# X,Y: how far from those edges. `desk edit` moves them with the mouse.\n"
 	"fetch \"microfetch\" at top-left 40,40\n";
 
+static void
+addline(char *s)
+{
+	lines = realloc(lines, (size_t)(nlines + 1) * sizeof *lines);
+	if (!lines)
+		die("out of memory");
+	lines[nlines++] = s;
+}
+
 /* somebody else has written the file since */
 static bool
 filechanged(void)
@@ -1394,27 +1423,22 @@ load(void)
 		Widget *w = &ws[nws];
 		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
 			line[--n] = 0;
-		lines = realloc(lines, (size_t)(nlines + 1) * sizeof *lines);
-		if (!lines)
-			die("out of memory");
-		lines[nlines] = xstrdup(line);
+		addline(xstrdup(line));
 		if (line[strspn(line, " \t")] != '#' && nws < MAXW) {
-			memset(w, 0, sizeof *w);
-			w->fd = w->efd[0] = w->efd[1] = -1;
+			fresh(w);
 			err[0] = 0;
 			if (parseline(line, w, err, sizeof err)) {
-				w->line = nlines;
+				w->line = nlines - 1;
 				w->next = 1; /* at once */
 				measure(w);
 				nws++;
 			} else {
 				if (*err)
-					fprintf(stderr, "desk: %s:%d: %s\n", cfgpath, nlines + 1, err);
+					fprintf(stderr, "desk: %s:%d: %s\n", cfgpath, nlines, err);
 				free(w->cmd);
 				w->cmd = NULL;
 			}
 		}
-		nlines++;
 	}
 	free(line);
 	fclose(f);
@@ -1439,11 +1463,8 @@ save(void)
 	for (int i = 0; i < nws; i++) {
 		fmtline(&ws[i], buf, sizeof buf);
 		if (ws[i].line < 0) { /* a new one: at the end */
-			lines = realloc(lines, (size_t)(nlines + 1) * sizeof *lines);
-			if (!lines)
-				die("out of memory");
-			lines[nlines] = NULL;
-			ws[i].line = nlines++;
+			ws[i].line = nlines;
+			addline(NULL);
 		}
 		free(lines[ws[i].line]);
 		lines[ws[i].line] = xstrdup(buf);
@@ -1726,8 +1747,7 @@ done_typing(void)
 		if (nws == MAXW || !tout)
 			return;
 		w = &ws[nws++];
-		memset(w, 0, sizeof *w);
-		w->fd = w->efd[0] = w->efd[1] = -1;
+		fresh(w);
 		w->line = -1;
 		w->on = tout;
 		snprintf(w->output, sizeof w->output, "%s", tout->name);
@@ -1743,9 +1763,7 @@ done_typing(void)
 		w->cmd = xstrdup(ibuf[0]);
 	}
 	w->every = atoi(ibuf[1]);
-	if (sscanf(ibuf[2], "%dx%d", &w->tcols, &w->trows) != 2 || w->tcols < 1 || w->trows < 1 ||
-	    w->tcols > MAXCOLS || w->trows > MAXROWS)
-		w->tcols = w->trows = 0;
+	termsize(ibuf[2], w);
 	w->next = 1; /* run it now */
 }
 
@@ -1791,8 +1809,7 @@ cursor(const char *name)
 static void
 p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
-	(void)d;
-	(void)p;
+	(void)d, (void)p;
 	pserial = serial;
 	pout = NULL;
 	for (int i = 0; i < nouts; i++)
@@ -1806,19 +1823,14 @@ p_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl
 static void
 p_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
-	(void)d;
-	(void)p;
-	(void)serial;
-	(void)s;
+	(void)d, (void)p, (void)serial, (void)s;
 	pout = NULL;
 }
 
 static void
 p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
-	(void)d;
-	(void)p;
-	(void)t;
+	(void)d, (void)p, (void)t;
 	px = wl_fixed_to_double(x);
 	py = wl_fixed_to_double(y);
 	if (dragging && sel && pout) {
@@ -1841,9 +1853,7 @@ static void
 p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
 	int x, y;
-	(void)d;
-	(void)p;
-	(void)serial;
+	(void)d, (void)p, (void)serial;
 	if (!editing || !pout || button != BTN_LEFT || typing)
 		return;
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -1885,11 +1895,7 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 static void
 p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v)
 {
-	(void)d;
-	(void)p;
-	(void)t;
-	(void)a;
-	(void)v;
+	(void)d, (void)p, (void)t, (void)a, (void)v;
 }
 
 static const struct wl_pointer_listener ptr_listener = {
@@ -1906,8 +1912,7 @@ static void
 k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t size)
 {
 	char *map;
-	(void)d;
-	(void)k;
+	(void)d, (void)k;
 	if (f != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 ||
 	    (map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
 		close(fd);
@@ -1926,11 +1931,7 @@ k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t size)
 static void
 k_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
-	(void)d;
-	(void)k;
-	(void)serial;
-	(void)s;
-	(void)keys;
+	(void)d, (void)k, (void)serial, (void)s, (void)keys;
 }
 
 static void repeat(uint32_t key);
@@ -1938,10 +1939,7 @@ static void repeat(uint32_t key);
 static void
 k_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
-	(void)d;
-	(void)k;
-	(void)serial;
-	(void)s;
+	(void)d, (void)k, (void)serial, (void)s;
 	repeat(0);
 }
 
@@ -2050,9 +2048,7 @@ press(uint32_t key)
 static void
 k_mods(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t g)
 {
-	(void)d;
-	(void)k;
-	(void)serial;
+	(void)d, (void)k, (void)serial;
 	if (xst)
 		xkb_state_update_mask(xst, dep, lat, lock, 0, 0, g);
 	shift = dep & 1;
@@ -2077,10 +2073,7 @@ repeat(uint32_t key)
 static void
 k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
 {
-	(void)d;
-	(void)k;
-	(void)serial;
-	(void)t;
+	(void)d, (void)k, (void)serial, (void)t;
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
 		if (key == rep_key)
 			repeat(0);
@@ -2098,8 +2091,7 @@ k_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key,
 static void
 k_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
 {
-	(void)d;
-	(void)k;
+	(void)d, (void)k;
 	rep_rate = rate;
 	rep_delay = delay;
 }
@@ -2143,9 +2135,7 @@ seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 static void
 seat_name(void *d, struct wl_seat *s, const char *n)
 {
-	(void)d;
-	(void)s;
-	(void)n;
+	(void)d, (void)s, (void)n;
 }
 
 static const struct wl_seat_listener seat_listener = { .capabilities = seat_caps, .name = seat_name };
@@ -2190,9 +2180,7 @@ o_name(void *d, struct wl_output *o, const char *n)
 static void
 o_desc(void *d, struct wl_output *o, const char *s)
 {
-	(void)d;
-	(void)o;
-	(void)s;
+	(void)d, (void)o, (void)s;
 }
 
 static const struct wl_output_listener out_listener = {
@@ -2230,8 +2218,7 @@ reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uin
 static void
 reg_remove(void *d, struct wl_registry *r, uint32_t name)
 {
-	(void)d;
-	(void)r;
+	(void)d, (void)r;
 	for (int i = 0; i < nouts; i++) {
 		if (outs[i].gid != name)
 			continue;
@@ -2368,8 +2355,6 @@ main(int argc, char *argv[])
 	sigemptyset(&mask);
 	sigaddset(&mask, SIGINT);
 	sigaddset(&mask, SIGTERM);
-	sigaddset(&mask, SIGUSR1);
-	sigaddset(&mask, SIGUSR2);
 	sigprocmask(SIG_BLOCK, &mask, NULL);
 	if ((sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK)) < 0)
 		die("signalfd: %s", strerror(errno));
@@ -2454,17 +2439,8 @@ main(int argc, char *argv[])
 			die("lost the Wayland display");
 		wl_display_dispatch_pending(dpy);
 
-		if (pfd[1].revents & POLLIN) {
-			struct signalfd_siginfo si;
-			while (read(sfd, &si, sizeof si) == sizeof si) {
-				if (si.ssi_signo == SIGUSR1)
-					rebuild = true;
-				else if (si.ssi_signo == SIGUSR2)
-					command("edit");
-				else
-					return 0;
-			}
-		}
+		if (pfd[1].revents & POLLIN) /* SIGINT, SIGTERM */
+			return 0;
 		if (pfd[3].revents & POLLIN) {
 			uint64_t n;
 			if (read(rep_fd, &n, sizeof n) == sizeof n && rep_key)
