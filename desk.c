@@ -44,6 +44,8 @@
 #define MAXW    64
 #define MAXOUT  16
 #define MAXOUTB (256 * 1024) /* what a command may print */
+#define ERRLINES 3           /* the end of what a command complains about */
+#define ERRCOLS 80
 #define MAXROWS 300          /* a growing screen */
 #define MAXCOLS 400
 #define WIDE    0xffffffffu  /* a cell that is the right half of a wide character */
@@ -127,6 +129,9 @@ typedef struct {
 	int fd;
 	char *out;
 	size_t outlen;
+	int efd[2];              /* its stderr: a pipe that stays from run to run; -1 = none yet */
+	char err[1024];          /* the end of it */
+	size_t errlen;
 	time_t next;             /* when to run it; 1 = now, 0 = not again */
 	bool again;              /* `desk run` came while it was running */
 	Output *on;
@@ -678,14 +683,54 @@ setoutput(Widget *w, const char *s, size_t n)
 	settext(w);
 }
 
+/* no output, but complaints: their last lines, dim, after the name */
+static void
+seterror(Widget *w)
+{
+	GString *g = g_string_new(w->name);
+	char *from, *nl;
+
+	setoutput(w, w->err, w->errlen);
+	from = w->text + strlen(w->text);
+	for (int n = 0; from > w->text && (from[-1] != '\n' || ++n < ERRLINES); from--)
+		;
+	g_string_append(g, ": ");
+	for (; *from; from = nl + (*nl != 0)) {
+		glong n;
+		nl = from + strcspn(from, "\n");
+		n = g_utf8_strlen(from, nl - from);
+		g_string_append_len(g, from, g_utf8_offset_to_pointer(from, n < ERRCOLS ? n : ERRCOLS) - from);
+		if (n > ERRCOLS)
+			g_string_append(g, "\u2026");
+		if (*nl)
+			g_string_append_c(g, '\n');
+	}
+	if (*w->text) { /* not only spaces */
+		unsigned c = ansi[8];
+		free(w->text);
+		w->text = xstrdup(g->str);
+		pango_attr_list_unref(w->attrs);
+		w->attrs = pango_attr_list_new();
+		addattr(w->attrs, pango_attr_foreground_new((c >> 16 & 255) * 257, (c >> 8 & 255) * 257, (c & 255) * 257), 0, g->len);
+	}
+	g_string_free(g, TRUE);
+}
+
 /* ---------------------------------------------------------------- text */
+
+/* nothing to show: no box on the desktop, only its name in edit mode */
+static bool
+blank(const Widget *w)
+{
+	return !w->text || !*w->text;
+}
 
 static PangoLayout *
 layout(cairo_t *cr, const Widget *w)
 {
 	PangoLayout *l = pango_cairo_create_layout(cr);
 	pango_layout_set_font_description(l, fdesc);
-	pango_layout_set_text(l, w->text ? w->text : "", -1);
+	pango_layout_set_text(l, blank(w) ? w->name : w->text, -1);
 	pango_layout_set_attributes(l, w->attrs);
 	return l;
 }
@@ -715,7 +760,7 @@ drawbox(cairo_t *cr, const Widget *w, double x, double y)
 		cairo_stroke(cr);
 	}
 	l = layout(cr, w);
-	setcol(cr, ink, 1);
+	setcol(cr, blank(w) ? ansi[8] : ink, 1);
 	cairo_move_to(cr, x + pad, y + pad);
 	pango_cairo_show_layout(cr, l);
 	g_object_unref(l);
@@ -919,7 +964,7 @@ show(Widget *w)
 {
 	if (editing || !nouts)
 		return;
-	if (!w->text || !*w->text) {
+	if (blank(w)) {
 		surf_free(&w->surf);
 		return;
 	}
@@ -965,6 +1010,25 @@ runterm(Widget *w)
 	term_reset(&w->term, w->trows, w->tcols, true);
 }
 
+/* what the command complains about: the end of it is kept */
+static void
+readerr(Widget *w)
+{
+	char tmp[4096];
+	ssize_t n;
+	/* not for ever: it may complain faster than this reads */
+	for (int i = 0; i < 32 && (n = read(w->efd[0], tmp, sizeof tmp)) > 0; i++) {
+		size_t len = (size_t)n, keep = w->errlen, max = sizeof w->err;
+		if (len > max)
+			len = max;
+		if (keep > max - len)
+			keep = max - len;
+		memmove(w->err, w->err + w->errlen - keep, keep);
+		memcpy(w->err + keep, tmp + (size_t)n - len, len);
+		w->errlen = keep + len;
+	}
+}
+
 static void
 run(Widget *w)
 {
@@ -977,6 +1041,11 @@ run(Widget *w)
 	}
 	if (pipe2(p, O_CLOEXEC) < 0)
 		return;
+	if (w->efd[0] < 0 && pipe2(w->efd, O_CLOEXEC) == 0)
+		fcntl(w->efd[0], F_SETFL, O_NONBLOCK);
+	if (w->efd[0] >= 0)
+		readerr(w); /* left from the run before */
+	w->errlen = 0;
 	if ((w->pid = fork()) < 0) {
 		w->pid = 0;
 		close(p[0]);
@@ -992,7 +1061,7 @@ run(Widget *w)
 		dup2(p[1], 1);
 		if ((nul = open("/dev/null", O_RDWR)) >= 0) {
 			dup2(nul, 0);
-			dup2(nul, 2);
+			dup2(w->efd[1] >= 0 ? w->efd[1] : nul, 2);
 		}
 		setenv("TERM", "xterm-256color", 1);
 		setenv("COLORTERM", "truecolor", 1);
@@ -1049,6 +1118,10 @@ readout(Widget *w)
 		return;
 	ended(w);
 	setoutput(w, w->out ? w->out : "", w->outlen);
+	if (w->efd[0] >= 0)
+		readerr(w);
+	if (blank(w))
+		seterror(w);
 	measure(w);
 	show(w);
 	if (editing)
@@ -1081,6 +1154,9 @@ widget_free(Widget *w)
 {
 	surf_free(&w->surf);
 	stop(w);
+	for (int i = 0; i < 2; i++)
+		if (w->efd[i] >= 0)
+			close(w->efd[i]);
 	term_free(&w->term);
 	free(w->cmd);
 	free(w->text);
@@ -1088,7 +1164,7 @@ widget_free(Widget *w)
 	if (w->attrs)
 		pango_attr_list_unref(w->attrs);
 	memset(w, 0, sizeof *w);
-	w->fd = -1;
+	w->fd = w->efd[0] = w->efd[1] = -1;
 }
 
 /* ---------------------------------------------------------------- file */
@@ -1292,11 +1368,12 @@ load(void)
 		lines[nlines] = xstrdup(line);
 		if (line[strspn(line, " \t")] != '#' && nws < MAXW) {
 			memset(w, 0, sizeof *w);
-			w->fd = -1;
+			w->fd = w->efd[0] = w->efd[1] = -1;
 			err[0] = 0;
 			if (parseline(line, w, err, sizeof err)) {
 				w->line = nlines;
 				w->next = 1; /* at once */
+				measure(w);
 				nws++;
 			} else {
 				if (*err)
@@ -1473,7 +1550,7 @@ paint_edit(void *owner, cairo_t *cr, int W, int H)
 	cairo_paint(cr);
 	for (int i = 0; i < nws; i++) {
 		Widget *w = &ws[i];
-		if (outof(w) != o || !w->text || !*w->text)
+		if (outof(w) != o)
 			continue;
 		place_xy(w, W, H, &x, &y);
 		drawbox(cr, w, x, y);
@@ -1483,7 +1560,8 @@ paint_edit(void *owner, cairo_t *cr, int W, int H)
 			cairo_rectangle(cr, x - 3, y - 3, w->w + 6, w->h + 6);
 			cairo_stroke(cr);
 		}
-		label(cr, w->name, x, y - 6, false);
+		if (!blank(w))
+			label(cr, w->name, x, y - 6, false);
 	}
 	if (dragging && sel && outof(sel) == o) {
 		double gx[3] = { gap, W / 2.0, W - gap }, gy[3] = { gap, H / 2.0, H - gap };
@@ -1611,7 +1689,7 @@ done_typing(void)
 			return;
 		w = &ws[nws++];
 		memset(w, 0, sizeof *w);
-		w->fd = -1;
+		w->fd = w->efd[0] = w->efd[1] = -1;
 		w->line = -1;
 		w->on = tout;
 		snprintf(w->output, sizeof w->output, "%s", tout->name);
@@ -1730,7 +1808,7 @@ p_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t bu
 		sel = NULL;
 		for (int i = nws - 1; i >= 0; i--) {
 			Widget *w = &ws[i];
-			if (outof(w) != pout || !w->text || !*w->text)
+			if (outof(w) != pout)
 				continue;
 			place_xy(w, pout->edit.w, pout->edit.h, &x, &y);
 			if (px >= x && px < x + w->w && py >= y && py < y + w->h) {
@@ -1901,13 +1979,8 @@ press(uint32_t key)
 	if (key == KEY_TAB && !dragging) {
 		/* the next widget, for the keys without a mouse */
 		int from = sel ? (int)(sel - ws) : -1;
-		for (int i = 1; i <= nws; i++) {
-			Widget *w = &ws[(from + i + nws) % nws];
-			if (w->text && *w->text) {
-				sel = w;
-				break;
-			}
-		}
+		if (nws)
+			sel = &ws[(from + 1) % nws];
 		redraw_edit();
 		return;
 	}
@@ -2263,7 +2336,7 @@ main(int argc, char *argv[])
 	atexit(stopall);
 
 	for (;;) {
-		struct pollfd pfd[4 + MAXW];
+		struct pollfd pfd[4 + 2 * MAXW];
 		int np = 4, timeout = -1;
 		time_t now = time(NULL);
 
@@ -2300,6 +2373,9 @@ main(int argc, char *argv[])
 		for (int i = 0; i < nws; i++)
 			if (ws[i].fd >= 0)
 				pfd[np++] = (struct pollfd){ .fd = ws[i].fd, .events = POLLIN };
+		for (int i = 0; i < nws; i++)
+			if (ws[i].efd[0] >= 0)
+				pfd[np++] = (struct pollfd){ .fd = ws[i].efd[0], .events = POLLIN };
 		/* a surface waits for its frame: look again soon */
 		for (int i = 0; i < nouts; i++)
 			if (outs[i].edit.dirty && (timeout < 0 || timeout > 16))
@@ -2352,6 +2428,9 @@ main(int argc, char *argv[])
 				close(c);
 			}
 		}
+		for (int i = 0; i < nws; i++)
+			if (ws[i].efd[0] >= 0)
+				readerr(&ws[i]);
 		for (int i = 0; i < nws; i++)
 			if (ws[i].fd >= 0) {
 				for (int j = 4; j < np; j++)

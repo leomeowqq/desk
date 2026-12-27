@@ -36,11 +36,17 @@ clock "tty-clock -c" at top-right 40,40 term 50x12
 - `term COLUMNSxROWS`: for a program that keeps drawing (tty-clock, btop):
   it runs in a terminal of this size, the box shows that terminal.
 
-A command that prints nothing has no box, until it prints something.
+A command that prints nothing has no box, until it prints something. If it
+prints nothing but complains (to stderr), the box shows the last lines of
+that: `fetch: sh: 1: microfetch: not found`. Add `2>/dev/null` to the
+command if its complaints are not worth a box.
 
 `desk run NAME` updates a widget when something happens, from a key, a hook
 or a script:
 
+```
+song "playerctl metadata title 2>/dev/null" at bottom-left 40,40
+```
 ```sh
 playerctl -F metadata title | while read -r _; do desk run song; done
 ```
@@ -49,7 +55,8 @@ If the command is still running, it runs once more when it ends.
 
 ## Edit mode
 
-`desk edit` dims the desktop and shows the widgets over the windows.
+`desk edit` dims the desktop and shows the widgets over the windows. One that
+has nothing to show now is a box with its name.
 
 - `n`: a new widget: type the command, `Tab` to how often it runs, `Tab` to
   the terminal size (for `term`), `Enter`;
